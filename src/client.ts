@@ -1,8 +1,8 @@
-import { domainRequestPath, VEHICLES_PATH } from './domains.js';
+import { domainRequestPath, VEHICLES_PATH, type DomainKind } from './domains.js';
 import type { TokenProvider } from './auth.js';
 import type { Transport, TransportResponse } from './transport.js';
 
-export type DomainKind = 'telemetry' | 'charging';
+export type { DomainKind };
 
 const VIN_RE = /^[A-HJ-NPR-Z0-9]{17}$/; // standard VIN alphabet: no I, O, Q
 
@@ -159,6 +159,7 @@ export class PolestarClient {
    * simply absent).
    */
   async domain(vin: string, kind: DomainKind, name: string): Promise<Record<string, unknown> | null> {
+    const normalizedVin = vin.trim().toUpperCase();
     // The privacy switch is enforced here rather than in each caller: a tool
     // that forgets to check it would otherwise still fetch the position and
     // spend quota on data the operator asked never to collect.
@@ -169,7 +170,7 @@ export class PolestarClient {
         403,
       );
     }
-    const path = domainRequestPath(vin, kind, name);
+    const path = domainRequestPath(normalizedVin, kind, name);
     const res = await this.requestRaw(path);
 
     if (res.status === 404 && parseErrorBody(res.body)?.error?.code === 'DATA_NOT_AVAILABLE') {
@@ -188,12 +189,12 @@ export class PolestarClient {
     if (data !== undefined && data !== null && !(typeof data === 'object' && !Array.isArray(data))) {
       throw new PolestarApiError('BAD_RESPONSE', `Domain ${kind}/${name} returned a non-object data payload.`, res.status);
     }
-    assertIdentity(envelope, data, vin, kind, name, this.opts.redactVin === true);
+    assertIdentity(envelope, data, normalizedVin, kind, name, this.opts.redactVin === true);
     if (data !== null && data !== undefined && typeof data === 'object' && !Array.isArray(data)) {
       const payload = data as Record<string, unknown>;
       const metaEventId = payload.metaEventId;
       this.opts.onDomainRead?.({
-        vin,
+        vin: normalizedVin,
         kind,
         name,
         data: payload,
@@ -224,7 +225,7 @@ export class PolestarClient {
       },
     });
     if (res.status === 401 && attempt === 0) {
-      this.tokenProvider.invalidate();
+      this.tokenProvider.invalidate(token);
       return this.requestRaw(path, attempt + 1);
     }
     return res;

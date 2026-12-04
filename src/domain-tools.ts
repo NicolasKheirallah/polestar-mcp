@@ -3,7 +3,6 @@
  * the support matrix. The registry itself is in domains.ts; this module turns it
  * into callable specs.
  */
-import type { DomainKind, PolestarClient } from './client.js';
 import { domainView, type DomainView } from './domain-view.js';
 import { toFailure } from './failure.js';
 import { formatAge, maskVin, observedAtMs } from './format.js';
@@ -18,8 +17,8 @@ import {
   type ToolDeps,
   type VinArgs,
 } from './tool-output.js';
-import { clientFor, readDomainFormatted, vehicleFor } from './vehicle-read.js';
-import { DOMAINS, domainPath, toolName } from './domains.js';
+import { clientFor, readDomain, vehicleFor } from './vehicle-read.js';
+import { DOMAINS, domainPath, toolName, type DomainKind } from './domains.js';
 import type { ToolSpec } from './tools.js';
 
 /** list_vehicles reads a credential's vehicles, so it takes the account selector too. */
@@ -61,33 +60,6 @@ interface DomainMatrixCounts {
   absent: number;
   failed: number;
   disallowed: number;
-}
-
-/**
- * Wrap a client so the payload of the Domain read it performs is observed.
- *
- * A Domain tool goes through `readDomainFormatted`, the one render path, which
- * keeps the payload only when `raw: true`. Attaching a typed view by calling the
- * client a second time would spend a second read on a cache miss. The wrapper
- * records the answer of the same call instead: one transport request, one
- * history record, one render path, and an honest typed view.
- */
-function clientCapturingDomain(
-  base: PolestarClient,
-  capture: (payload: Record<string, unknown>) => void,
-): PolestarClient {
-  const wrap = (client: PolestarClient): PolestarClient =>
-    ({
-      vehicles: () => client.vehicles(),
-      resolveVin: (vin?: string) => client.resolveVin(vin),
-      domain: async (vin: string, kind: DomainKind, name: string) => {
-        const payload = await client.domain(vin, kind, name);
-        if (payload !== null) capture(payload);
-        return payload;
-      },
-      forDelegation: (account: string | undefined) => wrap(client.forDelegation(account)),
-    }) as unknown as PolestarClient;
-  return wrap(base);
 }
 
 function matrixLine(entry: DomainMatrixEntry, nowMs: number): string {
@@ -164,6 +136,18 @@ export function domainToolSpecs(deps: ToolDeps): ToolSpec[] {
             `${DOMAINS.length} domains (read-only; a domain a vehicle does not report answers DATA_NOT_AVAILABLE, which is not an error):`,
             ...DOMAINS.map((d) => `  ${toolName(d)}, ${domainPath(d.kind, d.name)} [scope ${d.scope}]`),
           ].join('\n'),
+          {
+            data: {
+              count: DOMAINS.length,
+              domains: DOMAINS.map((d) => ({
+                kind: d.kind,
+                name: d.name,
+                tool: toolName(d),
+                path: domainPath(d.kind, d.name),
+                scope: d.scope,
+              })),
+            },
+          },
         ),
     },
     {
@@ -245,7 +229,7 @@ export function domainToolSpecs(deps: ToolDeps): ToolSpec[] {
     },
     ...DOMAINS.map((domain): ToolSpec => ({
       name: toolName(domain),
-      title: `Get ${domain.name}`,
+      title: `Get ${domain.name.replace(/-/g, ' ')}`,
       // Endpoint and scope are operator facts: list_domains answers them once,
       // and repeating them on 15 model-facing descriptions cost about 1.4 KB of
       // every session's tool list without adding a routing cue.
@@ -253,19 +237,21 @@ export function domainToolSpecs(deps: ToolDeps): ToolSpec[] {
       args: { ...vinArg, ...rawArg, ...delegatedAccountArg },
       annotations: { readOnlyHint: true, openWorldHint: true },
       run: async (args, ctx) => {
-        let payload: Record<string, unknown> | null = null;
-        const result = await readDomainFormatted(
-          { ...deps, client: clientCapturingDomain(deps.client, (data) => { payload = data; }) },
-          domain,
-          args as ReadArgs,
-          ctx,
-        );
-        if (result.structuredContent?.ok !== true) return result;
-        // `raw: true` already put the untouched payload in `data`; that promise
-        // wins over the compact view. Every other success carries the view.
-        if (result.structuredContent.data !== undefined) return result;
-        result.structuredContent.data = payload === null ? { reported: false } : domainView(domain.name, payload);
-        return result;
+        const outcome = await readDomain(deps, domain, args as ReadArgs, ctx);
+        if (!outcome.ok) return outcome.result;
+        const { reading } = outcome;
+        const structuredData =
+          reading.data !== undefined
+            ? reading.data
+            : reading.payload === null || reading.payload === undefined
+              ? { reported: false }
+              : domainView(domain.name, reading.payload);
+        return text(reading.text, {
+          vin: maskVin(reading.vin, deps.redactVin),
+          tool: toolName(domain),
+          ...(reading.ageSeconds !== undefined ? { ageSeconds: reading.ageSeconds } : {}),
+          data: structuredData,
+        });
       },
     })),
   ];

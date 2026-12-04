@@ -10,8 +10,9 @@
  * pinned to a constant so fixture assertions stay deterministic.
  */
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, loadEnvFileInto } from '../src/config.js';
 import { TokenProvider } from '../src/auth.js';
 import { PolestarClient } from '../src/client.js';
 import { HttpTransport } from '../src/transport.js';
@@ -19,7 +20,11 @@ import { DOMAINS } from '../src/domains.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const fromArg = process.argv.indexOf('--from');
-const STAGED = fromArg > -1 ? path.resolve(process.argv[fromArg + 1] ?? '') : undefined;
+if (fromArg > -1 && !process.argv[fromArg + 1]?.trim()) {
+  console.error('CAPTURE_FAILED: --from requires a capture directory path');
+  process.exit(1);
+}
+const STAGED = fromArg > -1 ? path.resolve(process.argv[fromArg + 1]!) : undefined;
 
 const SYNTHETIC_VIN = 'YSMTEST22PL000001';
 const PINNED_EPOCH_S = 1_767_225_600; // 2026-01-01T00:00:00Z, so ages in tests are deterministic
@@ -45,7 +50,7 @@ function sanitize(value: unknown, key = ''): unknown {
 }
 
 const outDir = STAGED ?? path.resolve(ROOT, '..', `capture-${new Date().toISOString().replace(/[:.]/g, '-')}`);
-if (!STAGED) mkdirSync(outDir, { recursive: true });
+if (!STAGED) mkdirSync(outDir, { recursive: true, mode: 0o700 });
 
 let responses: Record<string, unknown> = {};
 if (STAGED) {
@@ -60,24 +65,20 @@ if (STAGED) {
   console.log(`re-sanitizing ${Object.keys(responses).length} captured responses from ${STAGED} (no network)`);
 } else {
   const env = { ...process.env };
-  const secretsFile = path.join(process.env.HOME ?? '', '.config', 'polestar-mcp', '.env.secrets');
-  if (existsSync(secretsFile)) {
-    for (const line of readFileSync(secretsFile, 'utf8').split('\n')) {
-      const i = line.indexOf('=');
-      if (i > 0 && !line.trim().startsWith('#')) {
-        const k = line.slice(0, i).replace(/^export\s+/, '').trim();
-        if (env[k] === undefined || env[k] === '') env[k] = line.slice(i + 1).trim().replace(/^["']|["']$/g, '');
-      }
-    }
-  }
+  const secretsFile = env.POLESTAR_ENV_FILE?.trim() || path.join(os.homedir(), '.config', 'polestar-mcp', '.env.secrets');
+  loadEnvFileInto(secretsFile, env);
   const config = loadConfig(env);
   const transport = new HttpTransport(config.timeoutMs);
   const tokens = new TokenProvider(transport, { tokenUrl: config.tokenUrl, clientId: config.clientId, clientSecret: config.clientSecret, ...(config.scopes !== undefined ? { scopes: config.scopes } : {}) });
-  const client = new PolestarClient(tokens, transport, { baseUrl: config.baseUrl, accountId: config.accountId });
-  mkdirSync(path.join(outDir, 'dataportal', 'telemetry'), { recursive: true });
-  mkdirSync(path.join(outDir, 'dataportal', 'charging'), { recursive: true });
+  const client = new PolestarClient(tokens, transport, {
+    baseUrl: config.baseUrl,
+    accountId: config.accountId,
+    ...(config.delegatedAccountId ? { delegatedAccountId: config.delegatedAccountId } : {}),
+  });
+  mkdirSync(path.join(outDir, 'dataportal', 'telemetry'), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(outDir, 'dataportal', 'charging'), { recursive: true, mode: 0o700 });
   const vehicles = await client.vehicles();
-  writeFileSync(path.join(outDir, 'dataportal', 'vehicles.json'), JSON.stringify({ data: vehicles, meta: { count: vehicles.length } }, null, 2));
+  writeFileSync(path.join(outDir, 'dataportal', 'vehicles.json'), JSON.stringify({ data: vehicles, meta: { count: vehicles.length } }, null, 2), { mode: 0o600 });
   responses['vehicles'] = { data: vehicles, meta: { count: vehicles.length } };
   const vin = vehicles[0];
   if (vin === undefined) throw new Error('credential sees no vehicles; nothing to capture');
@@ -85,7 +86,7 @@ if (STAGED) {
     try {
       const data = await client.domain(vin, domain.kind, domain.name);
       const body = data === null ? { error: { code: 'DATA_NOT_AVAILABLE', httpStatus: 404 } } : { data, meta: { domain: domain.name, vin } };
-      writeFileSync(path.join(outDir, 'dataportal', domain.kind, `${domain.name}.json`), JSON.stringify(body, null, 2));
+      writeFileSync(path.join(outDir, 'dataportal', domain.kind, `${domain.name}.json`), JSON.stringify(body, null, 2), { mode: 0o600 });
       responses[`${domain.kind}/${domain.name}`] = body;
       console.log(`  captured ${domain.kind}/${domain.name}`);
     } catch (err) {
@@ -95,7 +96,7 @@ if (STAGED) {
   writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify({
     dump_created_at: new Date().toISOString(), target_vin: vin,
     endpoints: Object.entries(responses).map(([k]) => ({ file: `dataportal/${k}.json`, endpoint: `/v1/vehicles/${vin}/${k}`, status: 200 })),
-  }, null, 2));
+  }, null, 2), { mode: 0o600 });
   console.log(`raw capture (contains a real VIN): ${outDir}, keep it outside the project tree`);
 }
 

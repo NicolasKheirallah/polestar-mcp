@@ -65,14 +65,15 @@ export function createSubscriptionPoller(deps: SubscriptionDeps): SubscriptionPo
   let timer: { unref?(): void } | undefined;
   /** One round at a time: a slow read must not stack the next tick on top of it. */
   let polling = false;
+  let stopped = false;
 
   const target = (uri: string) => {
     const ref = parseResourceUri(uri);
-    return ref !== undefined && VIN_RE.test(ref.vin) ? ref : undefined;
+    return ref !== undefined && VIN_RE.test(ref.vin) ? { ...ref, vin: ref.vin.toUpperCase() } : undefined;
   };
 
   function start(): void {
-    if (timer !== undefined) return;
+    if (stopped || timer !== undefined) return;
     timer = setTimer(() => void pollOnce().catch(() => undefined), intervalMs);
   }
 
@@ -83,6 +84,7 @@ export function createSubscriptionPoller(deps: SubscriptionDeps): SubscriptionPo
   }
 
   async function subscribe(uri: string): Promise<void> {
+    if (stopped) return;
     const ref = target(uri);
     if (ref === undefined) {
       throw invalidSubscription(uri, 'the URI does not name a registered Domain of a 17-character VIN.');
@@ -95,11 +97,16 @@ export function createSubscriptionPoller(deps: SubscriptionDeps): SubscriptionPo
     }
     try {
       const data = await deps.read(ref.vin, ref.kind, ref.name);
+      if (stopped) return;
       lastEventId.set(uri, (data?.metaEventId as string | undefined) ?? undefined);
-    } catch {
+    } catch (err) {
+      if (stopped) return;
+      if (err instanceof Error && 'code' in err && (err as { code?: unknown }).code === 'LOCATION_DISALLOWED') {
+        throw invalidSubscription(uri, err.message);
+      }
       lastEventId.set(uri, undefined);
     }
-    start();
+    if (!stopped) start();
   }
 
   function unsubscribe(uri: string): void {
@@ -116,12 +123,13 @@ export function createSubscriptionPoller(deps: SubscriptionDeps): SubscriptionPo
    * read again.
    */
   function finish(): void {
+    stopped = true;
     stopTimer();
     lastEventId.clear();
   }
 
   async function pollOnce(): Promise<void> {
-    if (polling) return;
+    if (stopped || polling) return;
     if (lastEventId.size === 0) {
       stopTimer();
       return;
@@ -135,10 +143,12 @@ export function createSubscriptionPoller(deps: SubscriptionDeps): SubscriptionPo
         return;
       }
       for (const [uri, seen] of [...lastEventId.entries()]) {
+        if (stopped || !lastEventId.has(uri)) continue;
         const ref = target(uri);
         if (ref === undefined) continue;
         try {
           const data = await deps.read(ref.vin, ref.kind, ref.name);
+          if (stopped || !lastEventId.has(uri)) continue;
           const eventId = data?.metaEventId as string | undefined;
           // The cloud re-serves the same id until the car reports something new, so
           // an id change is the only notification worth sending. The new id is
@@ -146,6 +156,7 @@ export function createSubscriptionPoller(deps: SubscriptionDeps): SubscriptionPo
           // notify used to advance the marker and lose that change forever.
           if (eventId !== undefined && eventId !== seen) {
             await deps.notify(uri);
+            if (stopped || !lastEventId.has(uri)) continue;
             lastEventId.set(uri, eventId);
           }
         } catch {

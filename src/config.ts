@@ -1,8 +1,12 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopbackHost } from './bind.js';
+import { DOMAINS } from './domains.js';
 
 export const DEFAULT_BASE_URL = 'https://pc-api.polestar.com/eu-north-1/data-portal/m2m';
+
+export type ToolsetName = 'core' | 'domains' | 'history';
+export const ALL_TOOLSETS: readonly ToolsetName[] = ['core', 'domains', 'history'];
 
 export interface Config {
   clientId: string;
@@ -38,6 +42,10 @@ export interface Config {
   sample: boolean;
   /** Seconds between sampler rounds (clamped 60..3600). */
   historySampleSeconds: number;
+  /** Optional override of which Domains the background sampler polls. */
+  sampleDomains?: string[];
+  /** Which tool groups to expose on the MCP surface (default: core, domains, history). */
+  toolsets: ToolsetName[];
   /** Owner-facing labels for VINs: "VIN=My Car;OTHER=Spouse's". Identity the API never returns. */
   vehicleLabels: Record<string, string>;
   /**
@@ -97,7 +105,7 @@ export const KNOWN_ENV_VARIABLES: readonly string[] = [
   'POLESTAR_CLIENT_ID', 'POLESTAR_CLIENT_SECRET', 'POLESTAR_ACCOUNT_ID', 'POLESTAR_DELEGATED_ACCOUNT_ID', 'POLESTAR_DELEGATED_ACCOUNT_IDS',
   'POLESTAR_BASE_URL', 'POLESTAR_M2M_TOKEN_ENDPOINT', 'POLESTAR_FIXTURES_DIR', 'POLESTAR_ENV_FILE',
   'POLESTAR_TIMEOUT_MS', 'POLESTAR_BUDGET', 'POLESTAR_BUDGET_PER_MINUTE', 'POLESTAR_BUDGET_LEDGER', 'POLESTAR_CACHE', 'POLESTAR_SCOPES', 'POLESTAR_HISTORY_DIR',
-  'POLESTAR_HISTORY_SAMPLE_SECONDS', 'POLESTAR_SAMPLE', 'POLESTAR_VEHICLE_LABELS', 'POLESTAR_REDACT_VIN', 'POLESTAR_ALLOW_LOCATION', 'POLESTAR_UNITS',
+  'POLESTAR_HISTORY_SAMPLE_SECONDS', 'POLESTAR_SAMPLE', 'POLESTAR_SAMPLE_DOMAINS', 'POLESTAR_TOOLSETS', 'POLESTAR_VEHICLE_LABELS', 'POLESTAR_REDACT_VIN', 'POLESTAR_ALLOW_LOCATION', 'POLESTAR_UNITS',
   'POLESTAR_LOG', 'POLESTAR_ENABLE_WRITES', 'POLESTAR_HTTP_PORT', 'POLESTAR_HTTP_HOST', 'POLESTAR_HTTP_TOKEN', 'POLESTAR_HTTP_ALLOWED_ORIGINS', 'POLESTAR_STRICT_ENV',
 ];
 
@@ -370,6 +378,48 @@ function flagEnv(raw: string | undefined, truthy: string[]): boolean {
   return truthy.includes((raw?.trim().toLowerCase() ?? ''));
 }
 
+function parseToolsetsOrThrow(raw: string | undefined): ToolsetName[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [...ALL_TOOLSETS];
+  const entries = trimmed.split(/[;,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (entries.length === 0) return [...ALL_TOOLSETS];
+  const valid = new Set<string>(ALL_TOOLSETS);
+  const out: ToolsetName[] = [];
+  for (const entry of entries) {
+    if (!valid.has(entry)) {
+      throw new InvalidConfigError(
+        'POLESTAR_TOOLSETS',
+        `${JSON.stringify(entry)} is not a known toolset.`,
+        `Use a comma-separated subset of: ${ALL_TOOLSETS.join(', ')}.`,
+      );
+    }
+    const typed = entry as ToolsetName;
+    if (!out.includes(typed)) out.push(typed);
+  }
+  return out;
+}
+
+function parseSampleDomainsOrThrow(raw: string | undefined): string[] | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const knownNames = new Set(DOMAINS.map((d) => d.name));
+  const entries = trimmed.split(/[;,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (entries.length === 0) return undefined;
+  const out: string[] = [];
+  for (const entry of entries) {
+    const normalized = entry.includes('/') ? entry.slice(entry.indexOf('/') + 1) : entry;
+    if (!knownNames.has(normalized)) {
+      throw new InvalidConfigError(
+        'POLESTAR_SAMPLE_DOMAINS',
+        `${JSON.stringify(entry)} is not a known Domain name.`,
+        `Use comma-separated Domain names such as battery,odometer,health,exterior,location.`,
+      );
+    }
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const fixturesDir = env.POLESTAR_FIXTURES_DIR?.trim() || undefined;
   const budgetLedgerPath = budgetLedgerPathOrThrow(env);
@@ -413,12 +463,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(budgetLedgerPath !== undefined ? { budgetLedgerPath } : {}),
     historySampleSeconds: positiveNumberEnv(env, 'POLESTAR_HISTORY_SAMPLE_SECONDS', 600, 'whole number'),
     sample: flagEnv(env.POLESTAR_SAMPLE, TRUTHY_ENV),
+    ...(parseSampleDomainsOrThrow(env.POLESTAR_SAMPLE_DOMAINS) !== undefined
+      ? { sampleDomains: parseSampleDomainsOrThrow(env.POLESTAR_SAMPLE_DOMAINS)! }
+      : {}),
+    toolsets: parseToolsetsOrThrow(env.POLESTAR_TOOLSETS),
     httpPort: httpPortOrThrow(env),
     httpHost: (env.POLESTAR_HTTP_HOST ?? '').trim() || '127.0.0.1',
     httpToken: (env.POLESTAR_HTTP_TOKEN ?? '').trim(),
     httpAllowedOrigins: allowedOriginsOrThrow(env.POLESTAR_HTTP_ALLOWED_ORIGINS),
-    cacheDisabled: flagEnv(env.POLESTAR_CACHE, ['off', 'disabled', '0', 'false']),
-    redactVin: flagEnv(env.POLESTAR_REDACT_VIN, ['1', 'true', 'on']),
+    cacheDisabled: flagEnv(env.POLESTAR_CACHE, FALSEY_ENV),
+    redactVin: flagEnv(env.POLESTAR_REDACT_VIN, TRUTHY_ENV),
     vehicleLabels: parseVehicleLabels(env.POLESTAR_VEHICLE_LABELS),
     allowLocation,
     units: unitsRaw === 'mi' || unitsRaw === 'miles' ? 'mi' : 'km',

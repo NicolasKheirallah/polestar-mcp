@@ -121,9 +121,11 @@ export function decideHttpRequest(request: HttpGuardRequest): HttpGuardDecision 
   } else {
     // Wildcard bind: the Host header names whichever interface address the
     // client dialled, and this server cannot enumerate them. Syntax is checked
-    // by taking the header's own hostname as the only allowed value.
+    // by taking the header's own hostname as the only allowed value, preserving
+    // RFC 3986 brackets for all IPv6 literals.
     const hostname = hostHeader.replace(/:\d+$/, '').replace(/\[|\]/g, '');
-    const host = validateHostHeader(hostHeader, [hostname === '::1' ? '[::1]' : hostname]);
+    const bracketed = hostname.includes(':') ? `[${hostname}]` : hostname;
+    const host = validateHostHeader(hostHeader, [bracketed]);
     if (!host.ok) {
       return { ok: false, status: 403, message: `Host ${JSON.stringify(hostHeader)} is not a valid host header.` };
     }
@@ -133,8 +135,32 @@ export function decideHttpRequest(request: HttpGuardRequest): HttpGuardDecision 
   if (originHeader === undefined || originHeader.trim() === '') {
     return { ok: true };
   }
-  const originHostnames: string[] = allowedOrigins.map(originHostnameOrSelf);
-  if (allowedOrigins.length === 0 && requestHost !== undefined) {
+  if (allowedOrigins.length > 0) {
+    // Explicit allowlist: match exact normalized scheme://host[:port] origins
+    // without silently widening to plaintext HTTP, arbitrary ports, or localhost.
+    let normalizedOrigin: string | undefined;
+    try {
+      const parsed = new URL(originHeader.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        normalizedOrigin = parsed.origin.toLowerCase();
+      }
+    } catch {
+      normalizedOrigin = undefined;
+    }
+    const allowedSet = new Set(allowedOrigins.map((entry) => entry.toLowerCase()));
+    if (normalizedOrigin === undefined || !allowedSet.has(normalizedOrigin)) {
+      return {
+        ok: false,
+        status: 403,
+        message:
+          `Origin ${JSON.stringify(originHeader)} is not allowed. ` +
+          'Add it to POLESTAR_HTTP_ALLOWED_ORIGINS if it is a legitimate client.',
+      };
+    }
+    return { ok: true };
+  }
+  const originHostnames: string[] = [];
+  if (requestHost !== undefined) {
     // Empty allowlist means same-host-origin only, so the request's own host is
     // the allowed origin. Loopback aliases are added on a loopback bind because
     // http://localhost and http://127.0.0.1 are the same machine.
@@ -148,21 +174,10 @@ export function decideHttpRequest(request: HttpGuardRequest): HttpGuardDecision 
       status: 403,
       message:
         `Origin ${JSON.stringify(originHeader)} is not allowed. ` +
-        (allowedOrigins.length === 0
-          ? 'Only the request host may call this listener; set POLESTAR_HTTP_ALLOWED_ORIGINS to admit another origin.'
-          : 'Add it to POLESTAR_HTTP_ALLOWED_ORIGINS if it is a legitimate client.'),
+        'Only the request host may call this listener; set POLESTAR_HTTP_ALLOWED_ORIGINS to admit another origin.',
     };
   }
   return { ok: true };
-}
-
-/** `https://app.example.com` -> `app.example.com`, the SDK origin guard's unit. */
-function originHostnameOrSelf(origin: string): string {
-  try {
-    return new URL(origin).hostname;
-  } catch {
-    return origin;
-  }
 }
 
 /**

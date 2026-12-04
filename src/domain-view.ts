@@ -7,6 +7,7 @@
  * cannot drift into two vocabularies. Values keep the units the API sends
  * (percent, kilometres, metres, watts); display conversion stays in `format.ts`.
  */
+import { activeWarnings } from './format.js';
 import {
   ampLimitA,
   availabilityView,
@@ -47,7 +48,7 @@ export function domainView(name: string, payload: Payload): DomainView {
   switch (name) {
     case 'availability': {
       const seen = availabilityView(payload);
-      return { availabilityStatus: seen.status, usageMode: seen.usageMode };
+      return withoutUndefined({ availabilityStatus: seen.status, usageMode: seen.usageMode });
     }
     case 'battery': {
       const seen = batteryView(payload);
@@ -84,6 +85,7 @@ export function domainView(name: string, payload: Payload): DomainView {
         daysToService: seen.daysToService,
         distanceToServiceKm: seen.distanceToServiceKm,
         engineHoursToService: numberField(payload, 'engineHoursToService'),
+        warnings: activeWarnings(payload),
       });
     }
     case 'location': {

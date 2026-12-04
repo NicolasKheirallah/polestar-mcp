@@ -12,8 +12,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -36,6 +36,7 @@ jobs:
       - run: npm run demo
       - run: npm run demo-dump
       - run: npm run check-secrets
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run check-tool-refs
       - run: npm run check-version
       - run: npm run check-server-json
@@ -59,8 +60,8 @@ jobs:
       matrix:
         node-version: [20.11, 22, 24]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -71,6 +72,8 @@ jobs:
       - run: npm test
       - run: npm run smoke
       - run: npm run smoke-bin
+      - run: npm run smoke-http
+      - run: npm run demo
       - run: npm run check-version
       - run: npm run check-server-json
       - run: node docs/check-docs.mjs tools
@@ -83,8 +86,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -106,11 +109,31 @@ jobs:
           ../.bin/polestar-mcp --version
           ../.bin/polestar-mcp --help >/dev/null
 
+  # Declared desktop platforms (mcpb/manifest.json) get their own build and test pass.
+  os-matrix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run demo
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Build image
         run: docker build -t polestar-mcp:ci .
       - name: Run as non-root and answer the healthcommand

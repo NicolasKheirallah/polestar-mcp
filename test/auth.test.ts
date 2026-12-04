@@ -125,3 +125,23 @@ test('a valid expiresIn still caches the token until expiry minus skew', async (
   assert.equal(await tp.token(), 'token-1');
   assert.equal(tp.expiresAt(), 3_600_000);
 });
+
+test('invalidate(failedToken) ignores stale tokens so concurrent 401s do not wipe a fresh token', async () => {
+  const transport = new ScriptedTransport([
+    ok({ accessToken: 'token-1', expiresIn: 3_600, tokenType: 'Bearer' }),
+    ok({ accessToken: 'token-2', expiresIn: 3_600, tokenType: 'Bearer' }),
+  ]);
+  const tp = new TokenProvider(transport, {
+    tokenUrl: 'https://x/token',
+    clientId: 'id',
+    clientSecret: 'secret',
+    now: () => 0,
+  });
+  assert.equal(await tp.token(), 'token-1');
+  tp.invalidate('token-1');
+  assert.equal(await tp.token(), 'token-2');
+  // A second staggered 401 still naming token-1 must not drop token-2.
+  tp.invalidate('token-1');
+  assert.equal(await tp.token(), 'token-2');
+  assert.equal(transport.calls.length, 2);
+});

@@ -17,7 +17,7 @@ function withDir(run: (dir: string) => void): void {
   }
 }
 
-test('history files are 0600 and per-vehicle directories 0700 on creation', () => {
+test('history files are 0600 and per-vehicle directories 0700 on creation', { skip: process.platform === 'win32' }, () => {
   withDir((dir) => {
     const store = new HistoryStore(dir);
     store.append(VIN, 'telemetry', 'battery', { observedAt: Date.now(), data: { batteryChargeLevelPercentage: 50 } });
@@ -26,7 +26,7 @@ test('history files are 0600 and per-vehicle directories 0700 on creation', () =
   });
 });
 
-test('an existing loose file is tightened on the next append', () => {
+test('an existing loose file is tightened on the next append', { skip: process.platform === 'win32' }, () => {
   withDir((dir) => {
     const store = new HistoryStore(dir);
     const file = path.join(dir, VIN, 'telemetry-battery.jsonl');
@@ -42,7 +42,7 @@ test('an existing loose file is tightened on the next append', () => {
   });
 });
 
-test('the retention rewrite keeps the file at 0600', () => {
+test('the retention rewrite keeps the file at 0600', { skip: process.platform === 'win32' }, () => {
   withDir((dir) => {
     const store = new HistoryStore(dir, 400);
     const file = path.join(dir, VIN, 'telemetry-battery.jsonl');

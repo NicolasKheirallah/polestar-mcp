@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "polestar-mcp",
   "display_name": "Polestar",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Read-only Polestar Data Portal (M2M) telemetry and charging for MCP clients.",
   "long_description": "Ask your Polestar questions in plain language and get answers from what the car reports: charge and range, locks and openings, service countdown, charging settings and windows, position when allowed, and an opt-in local history for battery and charging trends. Every tool is a read; the published Data Portal v1 API has no write endpoint.",
   "author": {
@@ -37,7 +37,11 @@
         "POLESTAR_CLIENT_ID": "${user_config.client_id}",
         "POLESTAR_CLIENT_SECRET": "${user_config.client_secret}",
         "POLESTAR_ACCOUNT_ID": "${user_config.account_id}",
-        "POLESTAR_ALLOW_LOCATION": "${user_config.allow_location}"
+        "POLESTAR_ALLOW_LOCATION": "${user_config.allow_location}",
+        "POLESTAR_UNITS": "${user_config.units}",
+        "POLESTAR_REDACT_VIN": "${user_config.redact_vin}",
+        "POLESTAR_VEHICLE_LABELS": "${user_config.vehicle_labels}",
+        "POLESTAR_HISTORY_DIR": "${user_config.history_dir}"
       }
     }
   },
@@ -68,6 +72,32 @@
       "title": "Allow location reads",
       "description": "Turn off to never request or return vehicle position.",
       "default": true,
+      "required": false
+    },
+    "units": {
+      "type": "string",
+      "title": "Distance units",
+      "description": "Preferred unit for distances and range: km or mi.",
+      "default": "km",
+      "required": false
+    },
+    "redact_vin": {
+      "type": "boolean",
+      "title": "Redact VINs",
+      "description": "Mask VINs in prose and structured output (raw: true still returns the upstream payload).",
+      "default": false,
+      "required": false
+    },
+    "vehicle_labels": {
+      "type": "string",
+      "title": "Vehicle labels",
+      "description": "Optional friendly names formatted as VIN=My Car;VIN2=Second Car.",
+      "required": false
+    },
+    "history_dir": {
+      "type": "directory",
+      "title": "Local history directory",
+      "description": "Optional directory for local telemetry history, charging sessions, and weekly digests.",
       "required": false
     }
   }

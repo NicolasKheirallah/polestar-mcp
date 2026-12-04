@@ -222,33 +222,65 @@ export function planCheapestCharge(input: ChargePlanInput): ChargePlan {
     };
   }
 
-  // Cheapest block of adjacent hourly slots. A block is adjacent only when every
+  // Cheapest block of adjacent hourly slots, scored by actual energy-weighted
+  // grid cost rather than an unweighted price sum so a fractional final hour is
+  // billed at the energy it actually draws. A block is adjacent only when every
   // step starts exactly one hour after the previous one, so a filtered-slot-run
   // across two nights is not mistaken for one charge.
+  const blockCost = (block: typeof slots): number => {
+    let rem = energyNeededKwh;
+    let total = 0;
+    for (const slot of block) {
+      const batteryKwh = Math.min(input.powerKw, Math.max(0, rem));
+      rem -= batteryKwh;
+      if (slot.price === undefined) return Number.POSITIVE_INFINITY;
+      total += slot.price * (batteryKwh / efficiency);
+    }
+    return total;
+  };
+
   let chosen: typeof slots = [];
   let bestIndex = -1;
-  let bestSum = Number.POSITIVE_INFINITY;
+  let bestCost = Number.POSITIVE_INFINITY;
   for (let index = 0; index + hoursInt <= slots.length; index += 1) {
     const block = slots.slice(index, index + hoursInt);
     const adjacent = block.every(
       (slot, position) => position === 0 || slot.startUtcMs - block[position - 1]!.startUtcMs === HOUR_MS,
     );
     if (!adjacent) continue;
-    const sum = block.reduce((total, slot) => total + (slot.price ?? Number.POSITIVE_INFINITY), 0);
-    if (sum < bestSum) {
-      bestSum = sum;
+    const cost = blockCost(block);
+    if (cost < bestCost - 1e-9) {
+      bestCost = cost;
       bestIndex = index;
     }
   }
 
   let contiguous = bestIndex >= 0;
+  let scheduled: Array<{ slot: (typeof slots)[number]; batteryEnergyKwh: number }> = [];
   if (bestIndex >= 0) {
     chosen = slots.slice(bestIndex, bestIndex + hoursInt);
+    let remainingKwh = energyNeededKwh;
+    scheduled = chosen.map((slot) => {
+      const batteryEnergyKwh = Math.min(input.powerKw, Math.max(0, remainingKwh));
+      remainingKwh -= batteryEnergyKwh;
+      return { slot, batteryEnergyKwh };
+    });
   } else {
-    chosen = [...slots]
+    // Non-contiguous fallback: allocate full hours to the cheapest slots and
+    // place any fractional remainder on the highest-priced chosen slot before
+    // sorting chronologically for display.
+    const cheapest = [...slots]
       .sort((a, b) => (a.price ?? Number.POSITIVE_INFINITY) - (b.price ?? Number.POSITIVE_INFINITY) || a.startUtcMs - b.startUtcMs)
       .slice(0, hoursInt);
-    chosen.sort((a, b) => a.startUtcMs - b.startUtcMs);
+    let remainingKwh = energyNeededKwh;
+    scheduled = cheapest
+      .map((slot) => {
+        const batteryEnergyKwh = Math.min(input.powerKw, Math.max(0, remainingKwh));
+        remainingKwh -= batteryEnergyKwh;
+        return { slot, batteryEnergyKwh };
+      })
+      .sort((a, b) => a.slot.startUtcMs - b.slot.startUtcMs);
+    chosen = scheduled.map((item) => item.slot);
     assumptions.push('The chosen hours are not contiguous, so charging may be interrupted between them');
   }
 
@@ -267,14 +299,8 @@ export function planCheapestCharge(input: ChargePlanInput): ChargePlan {
     };
   }
 
-  // Allocate energy from the chosen schedule: a full hour is one hour at the
-  // modelled power, the last hour takes only what is still missing. Spreading
-  // the need evenly over rounded-up hours billed boundary energy at the wrong
-  // price and overstated the cost of a partially used hour.
-  let remainingKwh = energyNeededKwh;
-  const steps: ChargePlanStep[] = chosen.map((slot) => {
-    const batteryEnergyKwh = Math.min(input.powerKw, Math.max(0, remainingKwh));
-    remainingKwh -= batteryEnergyKwh;
+  // Build steps from the energy-weighted allocation computed above.
+  const steps: ChargePlanStep[] = scheduled.map(({ slot, batteryEnergyKwh }) => {
     const gridEnergyKwh = batteryEnergyKwh / efficiency;
     const price = slot.price!;
     return {

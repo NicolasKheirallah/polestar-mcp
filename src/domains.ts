@@ -8,10 +8,8 @@
  * the gates. Adding a Domain then meant remembering all of them: the ones that
  * were forgotten failed silently, one of them by spending real daily quota.
  */
-import type { DomainKind as Kind } from './client.js';
-
-/** Re-exported because the registry is the natural place a caller looks for it. */
-export type DomainKind = Kind;
+/** The two read families published by the Polestar Data Portal M2M v1 API. */
+export type DomainKind = 'telemetry' | 'charging';
 
 export interface DomainSpec {
   kind: DomainKind;
@@ -408,9 +406,9 @@ export function parseResourceUri(uri: string): DomainRef | undefined {
   } catch {
     return undefined;
   }
+  if (parsed.protocol !== 'polestar:') return undefined;
   const path = parsed.host === 'vehicle' ? `/vehicle${parsed.pathname}` : parsed.pathname;
-  const ref = parseDomainPath(path);
-  return ref === undefined ? undefined : { ...ref, name: ref.name };
+  return parseDomainPath(path);
 }
 
 export function parseDomainPath(pathname: string): DomainRef | undefined {

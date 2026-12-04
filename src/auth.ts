@@ -87,13 +87,15 @@ export class TokenProvider {
   }
 
   /**
-   * Drop the cached token so the next call fetches a fresh one. The in-flight
-   * promise is left alone on purpose: it was started with credentials that were
-   * valid when issued, and discarding it would make every concurrent caller
-   * behind it re-request a token for no gain.
+   * Drop the cached token so the next call fetches a fresh one. When the
+   * caller names the token that failed, only that token is dropped: concurrent
+   * 401s on an already-replaced token do not wipe out the fresh one. The
+   * in-flight promise is left alone on purpose.
    */
-  invalidate(): void {
-    this.cached = undefined;
+  invalidate(failedToken?: string): void {
+    if (failedToken === undefined || this.cached?.token === failedToken) {
+      this.cached = undefined;
+    }
   }
 
   /** Epoch ms when the current token stops being trusted (undefined if none). */

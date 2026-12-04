@@ -2,7 +2,7 @@
 
 Who this is for: everyone. Users can skim the tables to see what questions their assistant can answer. Developers will find the exact endpoint, OAuth scope, and output shape behind each tool.
 
-There are 26 tools registered on every start, and 36 with history enabled (ten history tools join when the server runs with a history directory). All of them are reads: every tool carries the MCP `readOnlyHint` annotation, so clients can auto-approve calls without prompting you. There is no tool that changes anything on the car, because the documented v1 API publishes no write endpoints (see [upstream-api.md](upstream-api.md)).
+There are 28 tools registered on every start, and 38 with history enabled (ten history tools join when the server runs with a history directory). All of them are reads: every tool carries the MCP `readOnlyHint` annotation, so clients can auto-approve calls without prompting you. There is no tool that changes anything on the car, because the documented v1 API publishes no write endpoints (see [upstream-api.md](upstream-api.md)).
 
 ## How tools map to the API
 
@@ -86,20 +86,22 @@ Average consumption: 20.1 kWh/100km
 
 With `raw: true` the untouched payload is appended after the summary, so nothing the humanizer does not yet cover is ever lost.
 
-## Aggregate tools (5)
+## Aggregate tools (6)
 
 The aggregates exist because the questions people actually ask span several domains. Each one reads its constituent domains through the cache, so it costs at most one live call per constituent and usually zero.
 
-- `get_car_status`: a one-call briefing: charge level and state, range, what is open and locked, availability, odometer, service countdown, and the newest data age across the six domains it reads. Use this instead of six separate `get_*` calls.
+- `get_car_status`: a one-call briefing: charge level and state, range, what is open and locked, availability, odometer, service countdown, and the oldest data age across the six domains it reads. Use this instead of six separate `get_*` calls. Also declares an MCP Apps UI resource (`ui://polestar/car-status`) for clients that render inline widgets.
 - `is_car_secure`: a true/false security check. Names anything open (doors, windows, hood, tailgate), whether the central lock is engaged, and the alarm state.
 - `get_needs_attention`: only the active warnings from the health domain (fluids, lights, 12V, service) plus the service countdown. An empty answer means nothing needs attention.
 - `get_charging_estimate`: energy and time needed to reach the target charge level. Uses the car's live charging power when plugged in, otherwise the configured amp limit times your AC phases (default 3), and derives pack capacity from the reported usable energy when available. Every assumption is stated in the answer.
 - `get_charging_setup`: one cached call over the seven charging settings (AC amp limit, target charge level, global charge window, parking climate timers, saved charge locations, charge-now override, and whether the car is at a saved charge location). Each reported setting carries its data age; an unsupported is-at-charge-location is named as a normal absence and any other unreported setting is named rather than omitted.
+- `get_fleet_status`: a one-call summary across all visible vehicles (up to 10): charge level, range, lock and alarm state, and active warning count from cached battery, exterior, and health reads. Unreported domains per vehicle are named explicitly.
 
-## Advisor tools (2)
+## Advisor tools (3)
 
-- `plan_cheapest_charge`: the read-only smart-charging advisor. You supply an hourly spot-price curve as an argument (so no external service is contacted); the tool combines it with the car's current charge level, target level, amp limit, and the charge window configured in the car's global charge timer, and computes the cheapest contiguous hours that deliver enough energy to reach the target. If the window is too short it falls back to the cheapest individual hours and says so. It never sends anything to the car.
+- `plan_cheapest_charge`: the read-only smart-charging advisor. You supply an hourly spot-price curve as an argument (so no external service is contacted); the tool combines it with the car's current charge level, target level, amp limit, and the charge window configured in the car's global charge timer, and computes the cheapest contiguous hours that deliver enough energy to reach the target. If the window is too short it falls back to the cheapest individual hours and says so. It never sends anything to the car. Also declares an MCP Apps UI resource (`ui://polestar/charge-plan`) for inline schedule rendering.
 - `get_departure_readiness`: given a departure time (`departureAt`, ISO 8601 with a UTC offset), or the next repeating parking climate timer when it is omitted, answers whether the car can be charged to its target and preconditioned by then. It names the latest charge deadline, the energy and window time needed, refuses to guess when only a one-shot timer without a date is configured, and ends with a read-only advice sentence: this server cannot start charging or climate.
+- `plan_trip_range`: checks whether the car's current battery range covers a planned trip distance (one-way or round-trip) with an optional arrival reserve (default 10%) and weather/speed derate, states every assumption, and flags whether a charging stop is needed. Read-only; no route or charger lookup.
 
 ## System tool (1)
 
@@ -126,7 +128,8 @@ Beyond tools, the server exposes:
 
 - **Resources**: `polestar://vehicle/{vin}/{telemetry|charging}/{domain}`. The list is derived from the credential's vehicles and the domain registry, VIN and domain arguments support completions, and a resource read returns the same humanized view as the matching tool.
 - **Subscriptions**: a client can subscribe to a resource URI. The server re-reads it once a minute through the cache and notifies the client only when the cloud's `metaEventId` changed, which happens only when the car actually reported something new. Subscriptions pause rather than spend the last 10% of the daily budget.
-- **Prompts**: two starter prompts (`car-status`, `charge-plan`) that wire common questions to the right tool sequence, plus `battery-health-report` when the history store is enabled.
+- **MCP Apps UI resources**: `ui://polestar/car-status` (bound to `get_car_status`) and `ui://polestar/charge-plan` (bound to `plan_cheapest_charge`) serve self-contained, zero-CDN HTML widgets (`text/html;profile=mcp-app`) for clients that support inline MCP Apps.
+- **Prompts**: three starter prompts (`car-status`, `charge-plan`, `departure-check`) that wire common questions to the right tool sequence, plus `battery-health-report`, `weekly-digest`, and `charging-cost` when the history store is enabled.
 
 ## When data is missing: DATA_NOT_AVAILABLE
 

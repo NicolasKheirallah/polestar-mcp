@@ -12,6 +12,7 @@ import {
   ampLimitA,
   batteryView,
   chargeWindow,
+  exteriorView,
   healthView,
   numberField,
   odometerMeters,
@@ -51,6 +52,7 @@ export const TIMELINE_SOURCES: readonly TimelineSource[] = [
   { kind: 'telemetry', name: 'battery', label: 'battery' },
   { kind: 'telemetry', name: 'odometer', label: 'odometer' },
   { kind: 'telemetry', name: 'location', label: 'location' },
+  { kind: 'telemetry', name: 'exterior', label: 'exterior' },
   { kind: 'telemetry', name: 'health', label: 'health' },
   { kind: 'charging', name: 'amp-limit', label: 'amp limit' },
   { kind: 'charging', name: 'target-soc', label: 'target charge level' },
@@ -132,11 +134,28 @@ function summarize(source: TimelineSource, data: Payload, units: Units): Summary
       }
       const parts = [`position ${where.latitude.toFixed(5)}, ${where.longitude.toFixed(5)}`];
       if (where.heading !== undefined) parts.push(`heading ${where.heading}°`);
-      if (where.speedKmh !== undefined) parts.push(`${where.speedKmh} km/h`);
+      if (where.speedKmh !== undefined) {
+        parts.push(units === 'mi' ? `${Math.round(where.speedKmh * 0.621371)} mph` : `${where.speedKmh} km/h`);
+      }
       if (where.altitude !== undefined) parts.push(`altitude ${where.altitude} m`);
       return {
         text: parts.join(' · '),
         key: JSON.stringify([where.latitude, where.longitude, where.heading, where.speedKmh, where.altitude]),
+      };
+    }
+    case 'telemetry/exterior': {
+      const view = exteriorView(data);
+      const openings = view.open.length === 0 ? 'all closed' : `open: ${view.open.join(', ')}`;
+      const lock =
+        view.lockState === 'locked'
+          ? 'locked'
+          : view.lockState === 'unlocked'
+            ? `unlocked (${view.unlockedLocks.join(', ')})`
+            : 'lock unknown';
+      const alarm = view.alarmState === 'triggered' ? 'alarm triggered' : `alarm ${view.alarmState}`;
+      return {
+        text: `${openings} · ${lock} · ${alarm}`,
+        key: JSON.stringify([view.open, view.lockState, view.unlockedLocks, view.alarmState]),
       };
     }
     case 'telemetry/health': {
@@ -302,6 +321,12 @@ export function buildTimeline(
         source: source.label,
         reason: input.anyRecords === false ? 'never-recorded' : 'no-records-in-window',
       });
+      if (
+        input.anyRecords === false &&
+        (source.name === 'health' || TIMELINE_SETTINGS_LABELS.includes(source.label))
+      ) {
+        includeUnsampledNote = true;
+      }
       continue;
     }
     recordCount += inWindow.length;
@@ -333,12 +358,6 @@ export function buildTimeline(
       if (!changed) continue;
       events.push({ atMs: item.atMs, seq: sequence, source: source.label, text });
       sequence += 1;
-    }
-    if (
-      input.anyRecords === false &&
-      (source.name === 'health' || TIMELINE_SETTINGS_LABELS.includes(source.label))
-    ) {
-      includeUnsampledNote = true;
     }
   }
 

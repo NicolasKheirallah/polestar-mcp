@@ -723,9 +723,9 @@ test('the instructions and prompts describe only the running surface', () => {
   const plain = surfaceFor({});
   const history = surfaceFor({ POLESTAR_HISTORY_DIR: tempDir('polestar-seams-history-') });
 
-  // The history prompt is registered only when its two tools are.
-  assert.deepEqual([...plain.surface.promptNames], ['car-status', 'charge-plan']);
-  assert.deepEqual([...history.surface.promptNames], ['car-status', 'charge-plan', 'battery-health-report']);
+  // The history prompts are registered only when their tools are.
+  assert.deepEqual([...plain.surface.promptNames], ['car-status', 'charge-plan', 'departure-check']);
+  assert.deepEqual([...history.surface.promptNames], ['car-status', 'charge-plan', 'departure-check', 'battery-health-report', 'weekly-digest', 'charging-cost']);
 
   const plainNames = new Set(plain.surface.toolNames);
   const historyNames = new Set(history.surface.toolNames);

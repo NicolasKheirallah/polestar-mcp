@@ -3,9 +3,10 @@ import { planCheapestCharge, type PriceSlot } from './planner.js';
 import { ampLimitA, batteryView, chargeWindow, targetSoc, type ChargeWindow } from './domain-data.js';
 import { chargeModel } from './charge-model.js';
 import { climateTimerEntries } from './aggregate-tools.js';
-import { formatUtcOffset, maskVin, normalizeHour } from './format.js';
+import { distance, formatUtcOffset, maskVin, normalizeHour } from './format.js';
 import { delegatedAccountArg, errorResult, vinArg, withData, type ToolContext, type ToolDeps, type ToolResult } from './tool-output.js';
 import { noData, readDomains, unknownData, vehicleFor } from './vehicle-read.js';
+import { CHARGE_PLAN_UI_URI } from './ui-apps.js';
 import type { ToolSpec } from './tools.js';
 
 const planArgs = {
@@ -195,6 +196,7 @@ export function advisorToolSpecs(deps: ToolDeps): ToolSpec[] {
         'Given hourly electricity prices, computes the cheapest hours inside the car\'s charge window (from global-charge-timer) that deliver enough energy to reach the target charge level. The plan is feasible only when the window can deliver the full energy need and the prices cover the scheduled hours; otherwise the shortfall, the non-contiguity, or the missing prices are stated. Cost is computed from the scheduled steps on grid energy at 90% AC efficiency.',
       args: planArgs,
       annotations: { readOnlyHint: true, openWorldHint: true },
+      _meta: { ui: { resourceUri: CHARGE_PLAN_UI_URI } },
       run: async (args: PlanArgs, ctx: ToolContext): Promise<ToolResult> => {
         try {
           const found = await vehicleFor(deps, ctx, args, 'pick-vehicle-plan');
@@ -511,6 +513,102 @@ export function advisorToolSpecs(deps: ToolDeps): ToolSpec[] {
             capacitySource: model.capacitySource ?? null,
             reasons,
             advice,
+          }, { vin });
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+
+    {
+      name: 'plan_trip_range',
+      title: 'Plan trip range and arrival charge',
+      description:
+        'Checks whether current battery range covers a planned trip (one-way or round-trip) with an optional arrival reserve and weather derate. Uses the car\'s reported range and charge level, states every assumption, and flags if a charging stop is needed.',
+      args: {
+        ...vinArg,
+        ...delegatedAccountArg,
+        distance: z.number().positive().describe('Trip distance in the active unit (km by default, or miles when POLESTAR_UNITS=mi).'),
+        roundTrip: z.boolean().optional().describe('Double the distance for a return trip (default false).'),
+        reservePct: z.number().min(0).max(50).optional().describe('Target arrival charge reserve in percent (default 10).'),
+        weatherDeratePct: z.number().min(0).max(40).optional().describe('Range derate percentage for cold weather or highway speed (default 0).'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+      run: async (
+        args: { vin?: string; delegated_account_id?: string; distance: number; roundTrip?: boolean; reservePct?: number; weatherDeratePct?: number },
+        ctx: ToolContext,
+      ): Promise<ToolResult> => {
+        try {
+          const found = await vehicleFor(deps, ctx, args, 'pick-vehicle-trip');
+          if (!found.ok) return found.result;
+          const { battery } = await readDomains(found.vehicle, {
+            battery: { kind: 'telemetry', name: 'battery' },
+          });
+          if (battery === null) {
+            return unknownData(found.vehicle, [{ kind: 'telemetry', name: 'battery' }], 'Without battery range and charge level the trip cannot be evaluated.');
+          }
+          const seen = batteryView(battery);
+          const rangeKm = seen.distanceToEmptyKm;
+          const socPct = seen.chargeLevelPct;
+          const vin = maskVin(found.vehicle.vin, deps.redactVin);
+          if (rangeKm === undefined || rangeKm <= 0) {
+            return withData(
+              `Unknown, not reported: vehicle ${found.vehicle.label} does not report a positive estimated range, so trip feasibility cannot be calculated.`,
+              { feasible: null, reason: 'estimatedDistanceToEmptyKm not reported' },
+              { vin },
+            );
+          }
+
+          const KM_PER_MILE = 1.609344;
+          const oneWayKm = deps.units === 'mi' ? args.distance * KM_PER_MILE : args.distance;
+          const roundTrip = args.roundTrip === true;
+          const requiredKm = roundTrip ? oneWayKm * 2 : oneWayKm;
+          const reservePct = args.reservePct ?? 10;
+          const deratePct = args.weatherDeratePct ?? 0;
+          const effectiveRangeKm = rangeKm * (1 - deratePct / 100);
+          const marginKm = effectiveRangeKm - requiredKm;
+
+          const estimatedArrivalSocPct = socPct !== undefined && effectiveRangeKm > 0
+            ? roundTo(socPct * (1 - requiredKm / effectiveRangeKm), 1)
+            : null;
+          const needsChargingStop = marginKm < 0 || (estimatedArrivalSocPct !== null && estimatedArrivalSocPct < reservePct);
+          const feasible = !needsChargingStop;
+
+          const assumptions: string[] = [
+            `based on the car's own range estimate (${distance(rangeKm, deps.units)})`,
+            `arrival reserve ${reservePct}%`,
+            ...(deratePct > 0 ? [`weather/speed derate ${deratePct}%`] : ['no weather/speed derate applied']),
+            'assumes linear range consumption without elevation or charger routing',
+          ];
+
+          const verdict = feasible
+            ? `Yes: trip fits within current range${estimatedArrivalSocPct !== null ? ` (estimated arrival ~${estimatedArrivalSocPct}%)` : ''}.`
+            : `No: a charging stop is needed (${marginKm < 0 ? `short by ${distance(Math.abs(marginKm), deps.units)}` : `estimated arrival ~${estimatedArrivalSocPct}% is below the ${reservePct}% reserve`}).`;
+
+          const lines = [
+            `Trip range check, ${found.vehicle.label}`,
+            `• Trip distance: ${distance(requiredKm, deps.units)}${roundTrip ? ' (round-trip)' : ' (one-way)'}`,
+            `• Effective range: ${distance(effectiveRangeKm, deps.units)}${deratePct > 0 ? ` (after ${deratePct}% derate from ${distance(rangeKm, deps.units)})` : ''}`,
+            `• Current charge: ${socPct !== undefined ? `${socPct}%` : 'not reported'}`,
+            ...(estimatedArrivalSocPct !== null ? [`• Estimated arrival charge: ~${Math.max(0, estimatedArrivalSocPct)}% (reserve ${reservePct}%)`] : []),
+            `• Range margin: ${marginKm >= 0 ? `+${distance(marginKm, deps.units)}` : `-${distance(Math.abs(marginKm), deps.units)}`}`,
+            `• Verdict: ${verdict}`,
+            `Assumptions: ${assumptions.join('; ')}.`,
+          ];
+
+          return withData(lines.join('\n'), {
+            feasible,
+            needsChargingStop,
+            roundTrip,
+            requiredKm: roundTo(requiredKm, 1),
+            reportedRangeKm: roundTo(rangeKm, 1),
+            effectiveRangeKm: roundTo(effectiveRangeKm, 1),
+            marginKm: roundTo(marginKm, 1),
+            socPct: socPct ?? null,
+            estimatedArrivalSocPct,
+            reservePct,
+            weatherDeratePct: deratePct,
+            assumptions,
           }, { vin });
         } catch (err) {
           return errorResult(err);

@@ -87,7 +87,9 @@ const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 export function priceAt(prices: readonly PriceSlot[], epochMs: number): number | undefined {
   for (const slot of prices) {
     const start = Date.parse(slot.startsAt);
-    if (Number.isFinite(start) && start <= epochMs && epochMs < start + HOUR_MS) return slot.price;
+    if (Number.isFinite(start) && Number.isFinite(slot.price) && start <= epochMs && epochMs < start + HOUR_MS) {
+      return slot.price;
+    }
   }
   return undefined;
 }
@@ -109,11 +111,9 @@ export interface CapacityEstimate {
 export function estimateCapacity(samples: HistoryRecord[], supplied?: number): CapacityEstimate {
   const assumptions: string[] = [];
   const missing: string[] = [];
-  if (supplied !== undefined) {
-    if (Number.isFinite(supplied) && supplied >= CAPACITY_MIN_KWH && supplied <= CAPACITY_MAX_KWH) {
-      assumptions.push(`capacity ${supplied} kWh supplied by the caller`);
-      return { capacityKwh: supplied, source: 'caller-supplied capacity', impliedFrom: 0, assumptions, missing };
-    }
+  const suppliedValid =
+    supplied !== undefined && Number.isFinite(supplied) && supplied >= CAPACITY_MIN_KWH && supplied <= CAPACITY_MAX_KWH;
+  if (supplied !== undefined && !suppliedValid) {
     missing.push(
       `caller-supplied capacity ${supplied} kWh is outside the ${CAPACITY_MIN_KWH} to ${CAPACITY_MAX_KWH} kWh plausibility range`,
     );
@@ -133,6 +133,21 @@ export function estimateCapacity(samples: HistoryRecord[], supplied?: number): C
     }
   }
   const value = median(estimates.map((estimate) => estimate.value));
+  if (suppliedValid) {
+    assumptions.push(`capacity ${supplied} kWh supplied by the caller`);
+    if (value !== undefined && Math.abs(supplied - value) / value > 0.2) {
+      assumptions.push(
+        `the history implies ${value.toFixed(1)} kWh and the caller said ${supplied} kWh; the caller figure is used, a difference this size is worth checking`,
+      );
+    }
+    return {
+      capacityKwh: supplied,
+      source: 'caller-supplied capacity',
+      impliedFrom: estimates.length,
+      assumptions,
+      missing,
+    };
+  }
   if (value === undefined) {
     missing.push(
       'pack capacity: the car reports neither dischargeInfo.energyAvailable nor a range beside the average consumption, and no capacityKwh was supplied',
@@ -143,19 +158,6 @@ export function estimateCapacity(samples: HistoryRecord[], supplied?: number): C
   assumptions.push(
     `capacity ${value.toFixed(1)} kWh is the median of ${estimates.length} record(s) using ${source ?? 'the car-reported values'}`,
   );
-  const suppliedDifference = supplied !== undefined && Number.isFinite(supplied) ? Math.abs(supplied - value) / value : undefined;
-  if (suppliedDifference !== undefined && suppliedDifference > 0.2) {
-    assumptions.push(
-      `the history implies ${value.toFixed(1)} kWh and the caller said ${supplied} kWh; the caller figure is used, a difference this size is worth checking`,
-    );
-    return {
-      capacityKwh: supplied,
-      source: 'caller-supplied capacity',
-      impliedFrom: estimates.length,
-      assumptions,
-      missing,
-    };
-  }
   return { capacityKwh: value, source, impliedFrom: estimates.length, assumptions, missing };
 }
 

@@ -153,21 +153,20 @@ const valueClockMs = (value: unknown): number | undefined => {
  */
 function nestedUpdatedAtMs(node: unknown, depth: number): number | undefined {
   if (node === null || typeof node !== 'object' || depth > VALUE_CLOCK_MAX_DEPTH) return undefined;
+  let newest: number | undefined;
+  const consider = (candidate: number | undefined): void => {
+    if (candidate !== undefined && (newest === undefined || candidate > newest)) newest = candidate;
+  };
   if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = nestedUpdatedAtMs(item, depth + 1);
-      if (found !== undefined) return found;
-    }
-    return undefined;
+    for (const item of node) consider(nestedUpdatedAtMs(item, depth + 1));
+    return newest;
   }
   const record = node as Record<string, unknown>;
-  const own = valueClockMs(record.updatedAtTimestamp);
-  if (own !== undefined) return own;
+  consider(valueClockMs(record.updatedAtTimestamp));
   for (const child of Object.values(record)) {
-    const found = nestedUpdatedAtMs(child, depth + 1);
-    if (found !== undefined) return found;
+    consider(nestedUpdatedAtMs(child, depth + 1));
   }
-  return undefined;
+  return newest;
 }
 
 /**
@@ -190,11 +189,13 @@ export function valueObservedAtMs(data: Payload): number | undefined {
   const record = asRecord(data);
   if (record === undefined) return undefined;
 
+  let maxNested: number | undefined;
   for (const [key, child] of Object.entries(record)) {
     if (key === 'updatedAtTimestamp') continue;
     const nested = nestedUpdatedAtMs(child, 1);
-    if (nested !== undefined) return nested;
+    if (nested !== undefined && (maxNested === undefined || nested > maxNested)) maxNested = nested;
   }
+  if (maxNested !== undefined) return maxNested;
 
   const targetClock = epochSecondsMs(asRecord(record.targetSoc)?.timestamp);
   if (targetClock !== undefined) return targetClock;

@@ -26,17 +26,32 @@ export interface ToolCallResult {
 
 export class StdioMcpClient {
   private readonly child: ChildProcess;
-  private readonly pending = new Map<number, (msg: JsonRpcMessage) => void>();
+  private readonly pending = new Map<number, { resolve: (msg: JsonRpcMessage) => void; reject: (err: Error) => void }>();
   private elicitationAnswer: Record<string, unknown> = { action: 'decline' };
   private nextId = 1;
   private stderrBuf = '';
+  private closedReason: string | undefined = undefined;
 
   private constructor(child: ChildProcess) {
     this.child = child;
+    const failAll = (reason: string): void => {
+      if (this.closedReason !== undefined) return;
+      this.closedReason = reason;
+      for (const [, entry] of this.pending) entry.reject(new Error(reason));
+      this.pending.clear();
+    };
+    child.on('error', (err) => failAll(`server spawn failed: ${err.message}`));
+    child.on('exit', (code, signal) => failAll(`server exited unexpectedly (code=${code}, signal=${signal})`));
     readline.createInterface({ input: child.stdout! }).on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      const msg = JSON.parse(trimmed) as JsonRpcMessage;
+      let msg: JsonRpcMessage;
+      try {
+        msg = JSON.parse(trimmed) as JsonRpcMessage;
+      } catch {
+        failAll(`server emitted non-JSON line on stdout: ${trimmed.slice(0, 120)}`);
+        return;
+      }
       // Server-initiated requests (elicitation) must be answered or the tool
       // call blocks until timeout. Tests choose by queueing an answer first.
       if (typeof msg.id === 'number' && typeof msg.method === 'string' && !this.pending.has(msg.id)) {
@@ -44,10 +59,10 @@ export class StdioMcpClient {
         return;
       }
       if (typeof msg.id === 'number') {
-        const resolve = this.pending.get(msg.id);
-        if (resolve) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
           this.pending.delete(msg.id);
-          resolve(msg);
+          entry.resolve(msg);
         }
       }
     });
@@ -67,12 +82,22 @@ export class StdioMcpClient {
   }
 
   request(method: string, params?: Record<string, unknown>): Promise<JsonRpcMessage> {
+    if (this.closedReason !== undefined) return Promise.reject(new Error(this.closedReason));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 30_000);
-      this.pending.set(id, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`timeout waiting for ${method}`));
+      }, 30_000);
+      this.pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.child.stdin!.write(
         JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }) + '\n',

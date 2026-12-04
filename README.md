@@ -6,9 +6,9 @@ Read-only MCP server for the Polestar Data Portal machine-to-machine (M2M) API. 
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server for the [Polestar Data Portal](https://data-portal.polestar.com), for clients such as Claude Desktop or Cursor, or your own.
 
-![version](https://img.shields.io/badge/version-0.3.0-blue)
+![version](https://img.shields.io/badge/version-0.4.0-blue)
 ![node](https://img.shields.io/badge/node-%3E%3D20.11-green)
-![tools](https://img.shields.io/badge/tools-26_default,_36_with_history-blueviolet)
+![tools](https://img.shields.io/badge/tools-28_default,_38_with_history-blueviolet)
 ![API](https://img.shields.io/badge/Polestar_API-read_only-orange)
 ![offline demo](https://img.shields.io/badge/offline_demo-yes-success)
 
@@ -22,7 +22,7 @@ The server connects an MCP client to the Polestar Data Portal. Ask "how is my ca
 
 The API is read-only, and so is this server. Every network call a tool makes is a GET; the only POST is the OAuth token request. Polestar's documented v1 API publishes no write endpoints, so nothing here can lock the car, start the climate, or change a charge limit. Every tool declares `readOnlyHint` and `idempotentHint`, and tools that reach the API also set `openWorldHint`. Clients that honour those hints may run reads without asking; clients that ignore them still show a confirmation.
 
-A default start exposes 26 tools. Setting `POLESTAR_HISTORY_DIR` adds ten history tools and raises the surface to 36. The extra tools answer questions the API cannot, such as how the battery has aged, what a charging session cost, and what changed this week.
+A default start exposes 28 tools. Setting `POLESTAR_HISTORY_DIR` adds ten history tools and raises the surface to 38. The extra tools answer questions the API cannot, such as how the battery has aged, what a charging session cost, and what changed this week.
 
 A question follows one path:
 
@@ -182,7 +182,7 @@ What the client supports changes the experience:
 | --- | --- |
 | Launches a stdio process | The full surface, including resource subscriptions |
 | Speaks Streamable HTTP | The same tools, resources, and prompts, but no subscriptions |
-| Supports MCP prompts | Sees `car-status` and `charge-plan`, plus `battery-health-report` with history enabled |
+| Supports MCP prompts | Sees `car-status`, `charge-plan`, and `departure-check`, plus `battery-health-report`, `weekly-digest`, and `charging-cost` with history enabled |
 | Honours `readOnlyHint` | May run reads without confirmation; clients that ignore hints still ask |
 | Supports MCP elicitation or the 2026 input flow | Several cars trigger a "which car" question; without it the call returns `AMBIGUOUS_VIN` with the known VINs |
 
@@ -193,11 +193,11 @@ The server writes diagnostics to stderr; stdout carries the MCP protocol. If the
 Run the two checks that do not need a client or a car:
 
 ```sh
-node build/server.js --version   # 0.3.0
+node build/server.js --version   # 0.4.0
 npm run demo                     # DUMP_OK
 ```
 
-Then ask the client for `polestar_status`. In live mode it reports the budget used, the cache state, and the token expiry; `get_car_status` answers with a data age. On startup the server writes a line like `live · v0.3.0 · budget 10000/day · cache on · history off` and `ready: 26 tools over 15 domains` to stderr. If nothing works, start with [Troubleshooting](#troubleshooting).
+Then ask the client for `polestar_status`. In live mode it reports the budget used, the cache state, and the token expiry; `get_car_status` answers with a data age. On startup the server writes a line like `live · v0.4.0 · budget 10000/day · cache on · history off` and `ready: 28 tools over 15 domains` to stderr. If nothing works, start with [Troubleshooting](#troubleshooting).
 
 ## Troubleshooting
 
@@ -306,13 +306,13 @@ One domain is one topic of vehicle data, such as `telemetry/battery`. The 15 `ge
 
 Every tool that reads a car takes an optional `vin`, the vehicle identification number. Omit it when the credential sees one vehicle. With several, the server asks the client which car when the client supports MCP elicitation or the 2026 input flow, validates the answer, and otherwise refuses with `AMBIGUOUS_VIN` and the known VINs so you can pass one explicitly. Argument names are strict; a misspelled `vin` is refused by name instead of quietly reading the default car. Third-party credentials can pass `delegated_account_id`, which is checked against the operator's allowlist because the API accepts unknown delegated IDs without complaint.
 
-A default start exposes 26 tools: 15 domain tools, 7 aggregate and planning tools, `list_vehicles`, `list_domains`, `list_vehicle_domains`, and `polestar_status`. With `POLESTAR_HISTORY_DIR` set, ten history tools join and the surface is 36.
+A default start exposes 28 tools: 15 domain tools, 9 aggregate and planning tools, `list_vehicles`, `list_domains`, `list_vehicle_domains`, and `polestar_status`. With `POLESTAR_HISTORY_DIR` set, ten history tools join and the surface is 38.
 
 ```mermaid
 flowchart TB
     Client[MCP client] --> Server[polestar-mcp]
     Server --> Domains[15 domain tools<br/>8 telemetry, 7 charging]
-    Server --> Aggregates[7 aggregate and planning tools]
+    Server --> Aggregates[9 aggregate and planning tools]
     Server --> Listings[3 listing tools]
     Server --> Status[polestar_status]
     Server --> History[10 history tools<br/>needs POLESTAR_HISTORY_DIR]
@@ -323,7 +323,7 @@ flowchart TB
 ```
 
 <details>
-<summary>All 36 tools, grouped</summary>
+<summary>All 38 tools, grouped</summary>
 
 | Tool | What it answers |
 | --- | --- |
@@ -354,8 +354,10 @@ flowchart TB
 | `get_needs_attention` | Active warnings only |
 | `get_charging_estimate` | Energy and time to target, assumptions shown |
 | `get_charging_setup` | All seven settings at once, each aged |
+| `get_fleet_status` | One-call summary across all visible vehicles (up to 10): charge, range, locks, warnings |
 | `plan_cheapest_charge` | Cheapest hours inside the car's charge window, given your spot prices |
 | `get_departure_readiness` | Whether the car can be charged and preconditioned by a departure time |
+| `plan_trip_range` | Whether current range covers a planned trip with arrival reserve and weather derate |
 | **System** | |
 | `polestar_status` | Budget used and remaining with reset time, cache hit rate, token expiry, mode |
 | **History** (opt-in) | |
@@ -403,7 +405,7 @@ Resource URIs are the one client-visible surface redaction does not cover. If a 
 All configuration is environment-only. Most installs set only the three credentials; everything else has a default. [`.env.example`](.env.example) lists every name as a template. The server warns about unrecognized variables and suggests the closest real name; with `POLESTAR_STRICT_ENV=1` a typo is fatal. A value that is present but unusable, such as a bad URL, a non-numeric timeout, or an out-of-range port, fails fast with the fix in the message.
 
 <details>
-<summary>Full configuration reference (29 variables)</summary>
+<summary>Full configuration reference (31 variables)</summary>
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -425,6 +427,8 @@ All configuration is environment-only. Most installs set only the three credenti
 | `POLESTAR_HISTORY_DIR` | unset | Enable the JSONL history store and the history tools here |
 | `POLESTAR_HISTORY_SAMPLE_SECONDS` | 600 | Seconds between sampler rounds (clamped 60 to 3600) |
 | `POLESTAR_SAMPLE` | off | `1` runs the background sampler (needs `POLESTAR_HISTORY_DIR`); polling spends quota |
+| `POLESTAR_SAMPLE_DOMAINS` | battery, odometer, location, exterior | Comma-separated Domain names the background sampler polls |
+| `POLESTAR_TOOLSETS` | core, domains, history | Comma-separated tool groups to expose (`core`, `domains`, `history`) |
 | `POLESTAR_VEHICLE_LABELS` | unset | `VIN=Name` pairs shown instead of VINs |
 | `POLESTAR_REDACT_VIN` | off | `1` masks VINs in answers. Exceptions: `raw:true`, resource URIs, on-disk history paths |
 | `POLESTAR_ALLOW_LOCATION` | on | `0` refuses location reads, strips coordinates, and refuses recorded position history |
@@ -447,7 +451,7 @@ A request travels client, tool, Polestar client, cache, retry, budget meter, API
 
 ```mermaid
 flowchart LR
-    C["MCP client<br/>stdio or HTTP"] --> T["26 or 36 read tools<br/>plain-language answer"]
+    C["MCP client<br/>stdio or HTTP"] --> T["28 or 38 read tools<br/>plain-language answer"]
     T --> K["PolestarClient<br/>VIN resolution<br/>identity checks"]
     K --> H["Cache<br/>per-domain TTLs<br/>stale-while-revalidate"]
     H --> R["Retry<br/>429 / 5xx<br/>Retry-After"]

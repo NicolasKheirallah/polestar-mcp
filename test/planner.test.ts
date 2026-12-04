@@ -97,7 +97,8 @@ test('planner picks the cheapest adjacent hours and the schedule delivers the en
   assert.equal(plan.feasible, true);
   assert.equal(plan.energyNeededKwh, 32);
   assert.equal(plan.steps.length, 4);
-  assert.equal(plan.steps[0]!.startsAt, '2026-09-20T00:00:00.000Z');
+  // [0.4, 0.3, 0.2, 0.6] at 10+10+10+2 kWh costs 11.332, beating [0.1, 0.5, 0.4, 0.3] at 11.778.
+  assert.equal(plan.steps[0]!.startsAt, '2026-09-20T02:00:00.000Z');
   assert.equal(plan.steps.reduce((total, step) => total + step.energyKwh, 0), 32, 'the steps must deliver the energy needed');
   plan.steps.forEach((step, index) => {
     const start = new Date(step.startsAt);
@@ -106,7 +107,7 @@ test('planner picks the cheapest adjacent hours and the schedule delivers the en
     assert.equal(start.getUTCMilliseconds(), 0);
     if (index > 0) assert.equal(Date.parse(step.startsAt), Date.parse(plan.steps[index - 1]!.endsAt), 'steps are adjacent in time');
   });
-  assert.equal(plan.totalCost, 11.778);
+  assert.equal(plan.totalCost, 11.332);
   assert.equal(plan.totalCost, Math.round(plan.steps.reduce((total, step) => total + step.cost, 0) * 1000) / 1000);
   assert.equal(plan.totalGridEnergyKwh, 35.555);
   assert.ok(plan.assumptions.some((line) => line.includes('90% AC efficiency')));
@@ -292,6 +293,44 @@ test('planner splits the last hour at the schedule instead of spreading energy e
   assert.deepEqual(plan.steps.map((step) => step.energyKwh), [13.8, 6.9], 'a full hour then the remaining half hour');
   assert.equal(plan.totalCost, 3.834);
   assert.equal(plan.totalCost, Math.round(plan.steps.reduce((total, step) => total + step.cost, 0) * 1000) / 1000);
+});
+
+test('planner minimizes energy-weighted cost rather than unweighted price sum on fractional hours', () => {
+  const plan = planCheapestCharge({
+    prices: hourly('2026-01-01T00:00:00Z', [0.1, 0.9, 0.05]),
+    socPct: 0,
+    targetPct: 11,
+    capacityKwh: 100,
+    powerKw: 10,
+    efficiency: 1,
+    windowStartHour: 0,
+    windowEndHour: 3,
+    nowMs: Date.parse('2026-01-01T00:00:00Z'),
+  });
+  assert.equal(plan.feasible, true);
+  assert.equal(plan.steps[0]!.startsAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(plan.totalCost, 1.9);
+});
+
+test('non-contiguous fallback places the fractional remainder on the highest-priced chosen slot', () => {
+  const plan = planCheapestCharge({
+    prices: [
+      { startsAt: '2026-01-01T00:00:00Z', price: 0.9 },
+      { startsAt: '2026-01-01T02:00:00Z', price: 0.1 },
+    ],
+    socPct: 0,
+    targetPct: 11,
+    capacityKwh: 100,
+    powerKw: 10,
+    efficiency: 1,
+    windowStartHour: 0,
+    windowEndHour: 6,
+    nowMs: Date.parse('2026-01-01T00:00:00Z'),
+  });
+  assert.equal(plan.feasible, true);
+  // 00:00 is the expensive slot so it takes only the 1 kWh remainder; 02:00 takes the full 10 kWh.
+  assert.deepEqual(plan.steps.map((s) => s.energyKwh), [1, 10]);
+  assert.equal(plan.totalCost, 1.9);
 });
 
 test('planner returns an empty feasible plan when the target is already reached', () => {

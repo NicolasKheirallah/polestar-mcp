@@ -79,15 +79,21 @@ export class RetryingTransport implements Transport {
             break;
           } catch (err) {
             const remaining = this.totalDeadlineMs - (this.now() - startedAt);
-            if (!(err instanceof RateLimitMinuteError) || err.retryInMs > remaining || attempt === this.maxAttempts) throw err;
+            if (!(err instanceof RateLimitMinuteError) || err.retryInMs > remaining) throw err;
             await this.sleep(err.retryInMs);
           }
         }
       }
       this.opts.budget?.consume();
 
+      const remainingBeforeAttempt = Math.max(1, this.totalDeadlineMs - (this.now() - startedAt));
+      const attemptRequest: TransportRequest =
+        request.timeoutMs === undefined || remainingBeforeAttempt < request.timeoutMs
+          ? { ...request, timeoutMs: remainingBeforeAttempt }
+          : request;
+
       try {
-        last = await this.inner.fetch(url, request);
+        last = await this.inner.fetch(url, attemptRequest);
       } catch (err) {
         const retryable =
           err instanceof TransportError &&

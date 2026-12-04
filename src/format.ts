@@ -24,7 +24,8 @@ import {
 export function humanizeEnum(value: unknown): string {
   if (typeof value !== 'string') return String(value ?? 'n/a');
   if (value === 'NO_WARNING' || value.endsWith('_NO_WARNING')) return 'OK';
-  if (value.endsWith('_UNSPECIFIED')) return 'Off';
+  if (value === 'HEATING_INTENSITY_UNSPECIFIED') return 'Off';
+  if (value.endsWith('_UNSPECIFIED')) return 'Unknown';
   const stripped = value
     .replace(/^CHARGING_STATUS_V2_/, '')
     .replace(/^CHARGING_STATUS_/, '')
@@ -122,8 +123,8 @@ export function maskVin(vin: string, redact: boolean): string {
   return redact ? `${vin.slice(0, 3)}…${vin.slice(-3)}` : vin;
 }
 
-/** A 17-character VIN shape, anywhere in free text. */
-const VIN_IN_TEXT = /\b[A-HJ-NPR-Z0-9]{17}\b/g;
+/** A 17-character VIN shape (upper or lower case, containing at least one digit), anywhere in free text. */
+const VIN_IN_TEXT = /\b(?=[A-HJ-NPR-Z0-9]*\d)[A-HJ-NPR-Z0-9]{17}\b/gi;
 
 /**
  * Mask every VIN-shaped run in free text, for surfaces that render text this
@@ -199,7 +200,9 @@ export function summarizeDomain(name: string, data: Record<string, unknown>, uni
       if (coordinate === undefined || coordinate.latitude === undefined) return ['Position unknown'];
       const details: string[] = [];
       if (coordinate.heading !== undefined) details.push(`heading ${coordinate.heading}°`);
-      if (coordinate.speedKmh !== undefined) details.push(`${coordinate.speedKmh} km/h`);
+      if (coordinate.speedKmh !== undefined) {
+        details.push(units === 'mi' ? `${Math.round(coordinate.speedKmh * 0.621371)} mph` : `${coordinate.speedKmh} km/h`);
+      }
       if (coordinate.altitude !== undefined) details.push(`altitude ${coordinate.altitude} m`);
       return [
         `Position: ${coordinate.latitude.toFixed(5)}, ${coordinate.longitude?.toFixed(5) ?? 'n/a'}${details.length > 0 ? ` (${details.join(', ')})` : ''}`,
@@ -208,7 +211,14 @@ export function summarizeDomain(name: string, data: Record<string, unknown>, uni
     }
     case 'exterior': {
       const exterior = exteriorView(data);
-      const lock = humanizeEnum(exterior.centralLock);
+      const lock =
+        exterior.lockState === 'locked'
+          ? 'Locked'
+          : exterior.lockState === 'unlocked'
+            ? `Unlocked (${exterior.unlockedLocks.join(', ')})`
+            : exterior.unknownLocks.length > 0
+              ? `Lock status unknown (${exterior.unknownLocks.join(', ')})`
+              : humanizeEnum(exterior.centralLock);
       const alarm = humanizeEnum(exterior.alarm).toLowerCase();
       return [
         exterior.open.length === 0
@@ -270,9 +280,29 @@ export function summarizeDomain(name: string, data: Record<string, unknown>, uni
       return [`Charge window: ${hours}${offset !== undefined ? ` (${offset})` : ''} (${state})`];
     }
     case 'parking-climate-timer': {
-      const timers = (data.parkingClimateTimers as { activated?: boolean; readyAt?: { hour?: number }; weekdays?: string[] }[] | undefined) ?? [];
-      if (timers.length === 0) return ['No parking climate timers'];
-      return timers.map((t) => `Climate timer: ready ${t.readyAt?.hour ?? 'n/a'}:00 ${t.weekdays?.join(',') ?? ''} · ${t.activated ? 'active' : 'inactive'}`);
+      const rawTimers = Array.isArray(data.parkingClimateTimers) ? data.parkingClimateTimers : [];
+      if (rawTimers.length === 0) return ['No parking climate timers'];
+      return rawTimers.map((entry) => {
+        const t = (entry !== null && typeof entry === 'object' ? entry : {}) as {
+          activated?: unknown;
+          repeat?: unknown;
+          readyAt?: { hour?: unknown; timeZone?: { offsetMinutes?: unknown } };
+          weekdays?: unknown;
+        };
+        const rawHour = typeof t.readyAt?.hour === 'number' ? normalizeHour(t.readyAt.hour) : undefined;
+        const hour = rawHour === undefined ? 'n/a' : `${String(rawHour).padStart(2, '0')}:00`;
+        const offset = formatUtcOffset(
+          typeof t.readyAt?.timeZone?.offsetMinutes === 'number' ? t.readyAt.timeZone.offsetMinutes : undefined,
+        );
+        const days = Array.isArray(t.weekdays) ? t.weekdays.filter((d): d is string => typeof d === 'string').join(',') : '';
+        const cadence = t.repeat === true ? 'repeating' : t.repeat === false ? 'one-shot' : undefined;
+        const parts = [
+          `Climate timer: ready ${hour}${offset !== undefined ? ` (${offset})` : ''}${days ? ` ${days}` : ''}`,
+          ...(cadence !== undefined ? [cadence] : []),
+          t.activated === true ? 'active' : 'inactive',
+        ];
+        return parts.join(' · ');
+      });
     }
     case 'charge-now':
       return [`Charge-now override: ${data.syncedOverrideChargeTimer ? 'present (synced)' : 'none'}`];

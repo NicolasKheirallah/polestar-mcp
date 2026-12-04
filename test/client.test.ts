@@ -88,8 +88,8 @@ test('a VIN that needs escaping is escaped, so it cannot add a path segment', as
     { status: 200, body: JSON.stringify({ data: { batteryChargeLevelPercentage: 52 } }) },
   ]);
   await client.domain('a/b', 'telemetry', 'battery');
-  assert.equal(transport.calls[1]!.url, `${BASE}${domainRequestPath('a/b', 'telemetry', 'battery')}`);
-  assert.ok(transport.calls[1]!.url.includes('a%2Fb'), 'the VIN is percent-encoded');
+  assert.equal(transport.calls[1]!.url, `${BASE}${domainRequestPath('A/B', 'telemetry', 'battery')}`);
+  assert.ok(transport.calls[1]!.url.includes('A%2FB'), 'the VIN is normalized and percent-encoded');
 });
 
 test('a successful read hands the recorder the unwrapped payload and its change id', async () => {

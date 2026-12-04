@@ -55,12 +55,15 @@ export function looksLikeJsonRpc(value: unknown): boolean {
   return idOk && (hasMethod || hasResult || hasError);
 }
 
+const MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024;
+
 export function createStdioInputFilter(
   source: NodeJS.ReadableStream,
   sink: NodeJS.WritableStream,
 ): StdioInputFilter {
   const input = new PassThrough();
   let buffer = Buffer.alloc(0);
+  let discardingOversized = false;
   let disposed = false;
 
   const writeFrame = (frame: unknown): void => {
@@ -89,10 +92,30 @@ export function createStdioInputFilter(
   };
 
   const onData = (chunk: Buffer | string): void => {
-    buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    buffer = Buffer.concat([buffer, incoming]);
     for (;;) {
       const index = buffer.indexOf(0x0a);
-      if (index < 0) return;
+      if (index < 0) {
+        if (buffer.length > MAX_STDIO_LINE_BYTES) {
+          buffer = Buffer.alloc(0);
+          if (!discardingOversized) {
+            discardingOversized = true;
+            writeFrame(INVALID_REQUEST);
+          }
+        }
+        return;
+      }
+      if (discardingOversized) {
+        buffer = buffer.subarray(index + 1);
+        discardingOversized = false;
+        continue;
+      }
+      if (index > MAX_STDIO_LINE_BYTES) {
+        buffer = buffer.subarray(index + 1);
+        writeFrame(INVALID_REQUEST);
+        continue;
+      }
       const line = buffer.toString('utf8', 0, index);
       buffer = buffer.subarray(index + 1);
       handleLine(line);

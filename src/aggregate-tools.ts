@@ -9,6 +9,7 @@ import {
   observedAtMs,
   pct,
   summarizeDomain,
+  vinLabel,
 } from './format.js';
 import {
   ampLimitA,
@@ -23,7 +24,8 @@ import {
 } from './domain-data.js';
 import { chargeModel } from './charge-model.js';
 import { delegatedAccountArg, errorResult, vinArg, withData, type ToolData, type ToolDeps, type VinArgs } from './tool-output.js';
-import { noData, readDomains, unknownData, vehicleFor, type DomainTarget } from './vehicle-read.js';
+import { clientFor, noData, readDomains, unknownData, vehicleFor, type DomainTarget } from './vehicle-read.js';
+import { CAR_STATUS_UI_URI } from './ui-apps.js';
 import type { ToolSpec } from './tools.js';
 
 /** get_charging_estimate adds the AC phase count and an optional capacity to the plain Vehicle argument. */
@@ -183,6 +185,7 @@ export function aggregateToolSpecs(deps: ToolDeps): ToolSpec[] {
         'One-call status of the car: charge level and charging state, target charge level, energy and the car\'s own time to full, range, lock/doors, availability, odometer, service countdown, plus the data age of each Domain and every Domain the car did not report. Costs several domain reads (cached); use instead of calling the get_* tools one by one.',
     args: { ...vinArg, ...delegatedAccountArg },
     annotations: { readOnlyHint: true, openWorldHint: true },
+    _meta: { ui: { resourceUri: CAR_STATUS_UI_URI } },
     run: async (args: VinArgs, ctx) => {
       try {
         const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-status');
@@ -195,7 +198,7 @@ export function aggregateToolSpecs(deps: ToolDeps): ToolSpec[] {
         if (battery) {
           const seen = batteryView(battery);
           lines.push(
-            `• Battery: ${pct(seen.chargeLevelPct)} · ${distance(seen.distanceToEmptyKm, deps.units)} range · ${humanizeEnum(seen.status)} · ${humanizeEnum(seen.connection)}`,
+            `• Battery: ${pct(seen.chargeLevelPct)} · ${distance(seen.distanceToEmptyKm, deps.units)} range`,
           );
           data.battery = {
             chargePct: seen.chargeLevelPct ?? null,
@@ -588,6 +591,106 @@ export function aggregateToolSpecs(deps: ToolDeps): ToolSpec[] {
           unreported,
           ...(oldest !== undefined ? { oldestSetting: oldest.name } : {}),
         }, { vin: maskVin(found.vehicle.vin, deps.redactVin) });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  },
+
+  {
+    name: 'get_fleet_status',
+    title: 'Get fleet status',
+    description:
+        'One-call summary across all visible vehicles (up to 10): charge level, range, lock and alarm state, and active warning count from cached battery, exterior, and health reads. Unreported domains per vehicle are named explicitly.',
+    args: { ...delegatedAccountArg },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    run: async (args: { delegated_account_id?: string }) => {
+      try {
+        const client = clientFor(deps, args?.delegated_account_id);
+        const allVins = await client.vehicles();
+        if (allVins.length === 0) {
+          return withData('No vehicles are visible to this credential.', { count: 0, shown: 0, truncated: false, vehicles: [] });
+        }
+        const MAX_FLEET = 10;
+        const selected = allVins.slice(0, MAX_FLEET);
+        const truncated = allVins.length > MAX_FLEET;
+        const nowMs = deps.nowMs?.() ?? Date.now();
+
+        const summaries = await Promise.all(
+          selected.map(async (vin) => {
+            const label = vinLabel(vin, deps.redactVin, deps.vehicleLabels);
+            const masked = maskVin(vin, deps.redactVin);
+            try {
+              const [battery, exterior, health] = await Promise.all([
+                client.domain(vin, 'telemetry', 'battery'),
+                client.domain(vin, 'telemetry', 'exterior'),
+                client.domain(vin, 'telemetry', 'health'),
+              ]);
+              const b = battery ? batteryView(battery) : undefined;
+              const e = exterior ? exteriorView(exterior) : undefined;
+              const warnings = health ? activeWarnings(health) : undefined;
+              const unreported: string[] = [];
+              if (battery === null) unreported.push('battery');
+              if (exterior === null) unreported.push('exterior');
+              if (health === null) unreported.push('health');
+              const ages = [battery, exterior, health]
+                .map((p) => (p ? observedAtMs(p) : undefined))
+                .filter((t): t is number => t !== undefined);
+              const oldestAgeSeconds = ages.length > 0 ? Math.max(0, Math.round((nowMs - Math.min(...ages)) / 1000)) : null;
+
+              const parts: string[] = [];
+              if (b) parts.push(`${pct(b.chargeLevelPct)} (${distance(b.distanceToEmptyKm, deps.units)})`);
+              else parts.push('battery unreported');
+              if (e) {
+                const lockText = e.lockState === 'locked' ? 'locked' : e.lockState === 'unlocked' ? 'unlocked' : 'lock unknown';
+                parts.push(e.open.length === 0 ? lockText : `${lockText}, ${e.open.length} open`);
+              } else {
+                parts.push('exterior unreported');
+              }
+              if (warnings !== undefined) {
+                parts.push(warnings.length === 0 ? 'no warnings' : `${warnings.length} warning(s)`);
+              } else {
+                parts.push('health unreported');
+              }
+
+              return {
+                line: `• ${label}: ${parts.join(' · ')}`,
+                record: {
+                  vin: masked,
+                  label,
+                  chargePct: b?.chargeLevelPct ?? null,
+                  rangeKm: b?.distanceToEmptyKm ?? null,
+                  chargingStatus: b ? humanizeEnum(b.status) : null,
+                  lockState: e?.lockState ?? null,
+                  openCount: e ? e.open.length : null,
+                  warningCount: warnings !== undefined ? warnings.length : null,
+                  unreported,
+                  oldestAgeSeconds,
+                },
+              };
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              return {
+                line: `• ${label}: read failed (${reason})`,
+                record: { vin: masked, label, error: reason },
+              };
+            }
+          }),
+        );
+
+        const lines = [
+          `Fleet status (${selected.length} of ${allVins.length} vehicle${allVins.length === 1 ? '' : 's'})`,
+          ...summaries.map((s) => s.line),
+        ];
+        if (truncated) {
+          lines.push(`Truncated to ${MAX_FLEET} vehicles to protect the call budget; pass a vin to get_car_status for others.`);
+        }
+        return withData(lines.join('\n'), {
+          count: allVins.length,
+          shown: selected.length,
+          truncated,
+          vehicles: summaries.map((s) => s.record),
+        });
       } catch (err) {
         return errorResult(err);
       }

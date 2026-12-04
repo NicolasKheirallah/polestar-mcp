@@ -58,6 +58,14 @@ if (!existsSync(path.join(ROOT, releaseNote))) {
   problems.push(`${releaseNote} does not mention ${version}`);
 }
 
+const mcpbPath = 'mcpb/manifest.json';
+if (existsSync(path.join(ROOT, mcpbPath))) {
+  const mcpb = readJson(mcpbPath);
+  if (mcpb.version !== version) {
+    problems.push(`mcpb/manifest.json version is ${mcpb.version}, package.json is ${version}`);
+  }
+}
+
 if (problems.length > 0) {
   console.error('VERSION_CHECK_FAILED:');
   for (const problem of problems) console.error(`  ${problem}`);

@@ -8,22 +8,20 @@ on:
   push:
     tags:
       - 'v*'
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
+
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
-          registry-url: https://registry.npmjs.org
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -32,7 +30,9 @@ jobs:
       - run: npm run coverage
       - run: npm run smoke
       - run: npm run smoke-bin
+      - run: npm run smoke-http
       - run: npm run demo
+      - run: npm run demo-dump
       - run: npm run check-secrets
       - run: npm run check-tool-refs
       - run: npm run check-version
@@ -43,27 +43,64 @@ jobs:
       - run: node docs/check-docs.mjs hygiene
       - name: The tag must match the single version source
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check release credentials
+        id: auth
+        env:
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+        run: echo "enabled=${HAS_NPM_TOKEN}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.auth.outputs.enabled == 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.auth.outputs.enabled == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - if: steps.auth.outputs.enabled == 'true'
+        run: npm ci
+      - if: steps.auth.outputs.enabled == 'true'
+        run: npm run build
       - name: Publish to npm with provenance
-        if: env.NPM_TOKEN != ''
+        if: steps.auth.outputs.enabled == 'true'
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - name: Install mcp-publisher
-        if: env.NPM_TOKEN != ''
+      - name: Install and verify mcp-publisher
+        if: steps.auth.outputs.enabled == 'true'
+        env:
+          MCP_PUBLISHER_VERSION: v1.3.4
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          set -euo pipefail
+          OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+          ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          ARCHIVE="mcp-publisher_${OS}_${ARCH}.tar.gz"
+          BASE="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$ARCHIVE" "${BASE}/${ARCHIVE}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o checksums.txt "${BASE}/checksums.txt"
+          grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c -
+          tar -xzf "$ARCHIVE" mcp-publisher
+          chmod +x mcp-publisher
       - name: Authenticate to the MCP Registry with GitHub OIDC
-        if: env.NPM_TOKEN != ''
+        if: steps.auth.outputs.enabled == 'true'
         run: ./mcp-publisher login github-oidc
       - name: Publish the server metadata to the MCP Registry
-        if: env.NPM_TOKEN != ''
+        if: steps.auth.outputs.enabled == 'true'
         run: ./mcp-publisher publish
       - name: Create the GitHub release
-        if: env.NPM_TOKEN != ''
+        if: steps.auth.outputs.enabled == 'true'
         run: gh release create "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Report the blocked publish
-        if: env.NPM_TOKEN == ''
+        if: steps.auth.outputs.enabled != 'true'
         run: |
           echo "::notice::npm and MCP Registry publishing skipped: NPM_TOKEN is not configured. See docs/releases/README.md for the owner release checklist."

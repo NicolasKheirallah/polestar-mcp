@@ -17,18 +17,31 @@ export interface CachingTransportOptions {
   /** Injectable clock for tests. */
   now?: () => number;
   /**
-   * Called when a stale-while-revalidate refresh fails. Without this the failed
-   * refresh was a dropped promise: the cache kept serving an entry that got
-   * staler by the minute, with no signal anywhere.
+   * Called when a stale-while-revalidate refresh fails (thrown error or
+   * non-cacheable HTTP 4xx/5xx). Without this the failed refresh was silent
+   * and the cache kept serving an entry that got staler by the minute.
    */
-  onRefreshError?: (detail: { url: string; message: string }) => void;
+  onRefreshError?: (detail: { url: string; message: string; status?: number }) => void;
+  /**
+   * Called when a background refresh receives HTTP 401 so the token provider
+   * can drop a revoked token instead of staying stuck on stale data until TTL.
+   */
+  onUnauthorized?: (failedToken?: string) => void;
+  /** Maximum number of cached entries before oldest entries are evicted. */
+  maxEntries?: number;
 }
 
 interface CacheEntry {
   response: TransportResponse;
   fetchedAt: number;
   ttlMs: number;
+  nextRetryAt?: number;
+  failureCount?: number;
 }
+
+const DEFAULT_MAX_ENTRIES = 1_000;
+const SWR_BACKOFF_BASE_MS = 5_000;
+const SWR_BACKOFF_MAX_MS = 60_000;
 
 /**
  * Cache lifetime comes from the registry: a Domain row states how long its own
@@ -132,35 +145,58 @@ export class CachingTransport implements Transport {
     }
 
     if (entry) {
-      // Expired: serve the last known value now, refresh in the background.
+      // Expired: serve the last known value now, refresh in the background
+      // unless a recent failed refresh placed this entry in backoff.
       this.stats.staleServed += 1;
-      // The refresh runs in the background on purpose: the caller already has an
-      // answer. Its failure is reported through onRefreshError, so the rejection
-      // is consumed here rather than escaping as an unhandled one.
-      void this.revalidate(key, url, request).catch(() => undefined);
+      if (entry.nextRetryAt === undefined || t >= entry.nextRetryAt) {
+        void this.revalidate(key, url, request, true).catch(() => undefined);
+      }
       return entry.response;
     }
 
     this.stats.misses += 1;
-    const response = await this.revalidate(key, url, request);
+    const response = await this.revalidate(key, url, request, false);
     return response;
   }
 
-  private revalidate(key: string, url: string, request: TransportRequest): Promise<TransportResponse> {
+  private revalidate(
+    key: string,
+    url: string,
+    request: TransportRequest,
+    background: boolean,
+  ): Promise<TransportResponse> {
     const existing = this.inflight.get(key);
     if (existing) return existing;
 
+    const maxEntries = this.opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
     const promise = this.inner
       .fetch(url, request)
       .then((response) => {
         const ttlMs = this.cacheableTtl(response, url);
         if (ttlMs !== undefined) {
+          this.entries.delete(key);
           this.entries.set(key, { response, fetchedAt: this.now(), ttlMs });
+          while (this.entries.size > maxEntries) {
+            const oldestKey = this.entries.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.entries.delete(oldestKey);
+          }
+          this.stats.refreshes += 1;
+        } else {
+          if (response.status === 401) {
+            const authHeader = headerValue(request.headers ?? {}, 'authorization');
+            const usedToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : undefined;
+            this.opts.onUnauthorized?.(usedToken);
+          }
+          if (background) {
+            this.recordBackoff(key);
+            this.opts.onRefreshError?.({ url, message: `HTTP ${response.status}`, status: response.status });
+          }
         }
-        this.stats.refreshes += 1;
         return response;
       })
       .catch((err: unknown) => {
+        if (background) this.recordBackoff(key);
         this.opts.onRefreshError?.({ url, message: err instanceof Error ? err.message : String(err) });
         throw err;
       })
@@ -171,6 +207,15 @@ export class CachingTransport implements Transport {
 
     this.inflight.set(key, promise);
     return promise;
+  }
+
+  private recordBackoff(key: string): void {
+    const stale = this.entries.get(key);
+    if (!stale) return;
+    const failures = (stale.failureCount ?? 0) + 1;
+    const delay = Math.min(SWR_BACKOFF_MAX_MS, SWR_BACKOFF_BASE_MS * 2 ** (failures - 1));
+    stale.failureCount = failures;
+    stale.nextRetryAt = this.now() + delay;
   }
 
   /** How long this response stays usable: the Domain's own TTL, or the negative TTL. */

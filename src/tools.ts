@@ -41,6 +41,8 @@ export interface ToolSpec<A extends object = Record<string, unknown>> {
     openWorldHint?: boolean;
     idempotentHint?: boolean;
   };
+  /** Optional MCP tool metadata, e.g. MCP Apps `{ ui: { resourceUri } }`. */
+  _meta?: Record<string, unknown>;
   /**
    * Method syntax, deliberately: it keeps the parameter bivariant, so one
    * `ToolSpec[]` can hold a tool that takes `{ vin?: string }` beside one that
@@ -82,6 +84,7 @@ export function registerTools(server: McpServer, specs: ToolSpec[]): void {
           openWorldHint: spec.annotations.openWorldHint ?? false,
           idempotentHint: spec.annotations.idempotentHint ?? true,
         },
+        ...(spec._meta !== undefined ? { _meta: spec._meta } : {}),
       },
       (args: unknown, ctx: unknown) => spec.run((args ?? {}) as Record<string, unknown>, (ctx ?? {}) as ToolContext),
     );

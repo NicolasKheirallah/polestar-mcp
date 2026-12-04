@@ -99,6 +99,8 @@ The server knows exactly which `POLESTAR_*` variables exist. When you set one it
 | `POLESTAR_HISTORY_DIR` | unset | Enable the local history store and background sampler in this directory |
 | `POLESTAR_HISTORY_SAMPLE_SECONDS` | 600 | Seconds between sampler rounds (clamped 60 to 3600) |
 | `POLESTAR_SAMPLE` | off | `1` (or `true`, `on`) actually runs the background sampler. Off by default: polling spends the shared quota |
+| `POLESTAR_SAMPLE_DOMAINS` | battery, odometer, location, exterior | Comma-separated Domain names the background sampler polls (location is still skipped when `POLESTAR_ALLOW_LOCATION=0`) |
+| `POLESTAR_TOOLSETS` | core, domains, history | Comma-separated subset of tool groups to expose (`core`, `domains`, `history`) to trim context size on token-constrained clients |
 | `POLESTAR_VEHICLE_LABELS` | unset | Semicolon-separated `VIN=Friendly Name` pairs; output uses the name instead of the VIN |
 | `POLESTAR_REDACT_VIN` | off | `1` (or `true`, `on`) masks VINs in tool output and in the structured envelope (first 3 and last 3 characters). `raw:true` is the exception: the payload comes back exactly as the API sent it, VIN included |
 | `POLESTAR_ALLOW_LOCATION` | on | `0` (or `false`, `off`, `disabled`) makes `get_location` refuse and strips coordinates from aggregates |
@@ -152,7 +154,7 @@ npm run demo
 npm run demo-dump
 ```
 
-Both commands work after a plain checkout and in the packed package. Point `POLESTAR_FIXTURES_DIR` at a captured dump to replay your own data instead.
+`npm run demo` works both after a plain checkout and in the packed npm package; `npm run demo-dump` is the contributor variant for a repository checkout. Point `POLESTAR_FIXTURES_DIR` at a captured dump to replay your own data instead.
 
 A dump without a token response fails with `AuthError: Token request failed (HTTP 404)`. That is intentional: the server does not silently skip authentication in fixture mode.
 

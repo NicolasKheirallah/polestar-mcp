@@ -27,8 +27,10 @@ const aggregateTools = [
   'get_needs_attention',
   'get_charging_estimate',
   'get_charging_setup',
+  'get_fleet_status',
   'plan_cheapest_charge',
   'get_departure_readiness',
+  'plan_trip_range',
   'polestar_status',
 ];
 
@@ -152,10 +154,10 @@ try {
     throw new Error(`resources/read error did not render through the shared failure text: ${badText.slice(0, 240)}`);
   }
 
-  // Prompts: three starters registered and retrievable.
+  // Prompts: six starters registered and retrievable (3 base + 3 history).
   const prompts = await client.request('prompts/list', {});
   const promptNames = ((prompts.result?.prompts as { name: string }[] | undefined) ?? []).map((p) => p.name).sort();
-  if (JSON.stringify(promptNames) !== JSON.stringify(['battery-health-report', 'car-status', 'charge-plan'])) {
+  if (JSON.stringify(promptNames) !== JSON.stringify(['battery-health-report', 'car-status', 'charge-plan', 'charging-cost', 'departure-check', 'weekly-digest'])) {
     throw new Error(`prompt mismatch: ${promptNames.join(', ')}`);
   }
 

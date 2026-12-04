@@ -599,13 +599,15 @@ test('the per-minute ceiling counts requests and rolls its window', () => {
   let now = Date.UTC(2026, 8, 18, 10, 0, 5);
   const minute = new MinuteWindowMeter(3, () => now);
   minute.consume(); minute.consume(); minute.consume();
-  assert.deepEqual(minute.snapshot(), { used: 3, limit: 3, resetsInMs: 55_000 });
+  assert.deepEqual(minute.snapshot(), { used: 3, limit: 3, resetsInMs: 60_000 });
+  // Crossing the calendar-minute boundary (55s later) must still hold the rolling 60s ceiling.
+  now += 55_000;
   assert.throws(() => minute.consume(), (err: unknown) => {
     assert.ok(err instanceof RateLimitMinuteError);
-    assert.equal(err.retryInMs, 55_000, 'tells the caller exactly when the window frees');
+    assert.equal(err.retryInMs, 5_000, 'tells the caller exactly when the rolling 60s window frees');
     return true;
   });
-  now += 60_000;                                  // next minute starts
+  now += 5_000;                                   // 60s after the oldest call
   minute.consume();
   assert.equal(minute.snapshot().used, 1, 'window rolled rather than accumulating');
 });

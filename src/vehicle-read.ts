@@ -58,15 +58,12 @@ export function clientFor(deps: ToolDeps, delegatedAccountId: string | undefined
 
 /**
  * Resolve which vehicle a call is about. One vehicle is implicit; none is an
- * error; several used to be an error too, which pushed the model to go fetch a
- * VIN list and retry. With the 2026-07-28 multi-round-trip flow the server can
- * instead ask the client to pick, and continue on the retry with the answer.
- * `elicitInput()` is deprecated and throws on this protocol revision.
+ * error; several ask the client when live elicitation (`elicitInput`, 2025-06-18)
+ * is available, or accept a pre-supplied / retried answer via `inputResponses`
+ * (2026-07-28), falling back to `AMBIGUOUS_VIN` otherwise.
  *
- * This is the one place that asks. Four of the eight tools that take a `vin` used
- * to skip it and fail with AMBIGUOUS_VIN instead, so whether a multi-car
- * credential got a question or an error depended on which tool the model happened
- * to call.
+ * This is the one place that asks, so every tool that takes a `vin` behaves the
+ * same way on a multi-car credential.
  */
 export async function resolveVinOrAsk(
   deps: ToolDeps,
@@ -89,8 +86,17 @@ export async function resolveVinOrAsk(
       if (deps.redactVin) {
         try {
           const visible = await deps.client.vehicles();
-          resolved = visible.find((vin) => maskVin(vin, true) === answer.vin) ?? answer.vin;
-        } catch {
+          const matches = visible.filter((vin) => maskVin(vin, true) === answer.vin);
+          if (matches.length > 1) {
+            throw new PolestarApiError(
+              'AMBIGUOUS_VIN',
+              `More than one vehicle matches the masked identifier ${answer.vin}. Pass an explicit vin or turn off POLESTAR_REDACT_VIN to disambiguate.`,
+              400,
+            );
+          }
+          resolved = matches[0] ?? answer.vin;
+        } catch (inner) {
+          if (inner instanceof PolestarApiError && inner.code === 'AMBIGUOUS_VIN') throw inner;
           // Fall through to resolveVin with the answer as given.
         }
       }
@@ -161,11 +167,24 @@ export async function vehicleFor(
   ctx: ToolContext | undefined,
   args: ReadArgs,
   requestKey: string,
+  options?: { verifyOwnership?: boolean },
 ): Promise<VehicleOutcome> {
   try {
     const scoped: ToolDeps = { ...deps, client: clientFor(deps, args.delegated_account_id) };
     const { vin } = await resolveVinOrAsk(scoped, ctx, args.vin, requestKey);
     const client = scoped.client;
+    if (options?.verifyOwnership === true) {
+      const visible = await client.vehicles();
+      const allowed = visible.some((candidate) => candidate.toUpperCase() === vin.toUpperCase());
+      if (!allowed) {
+        const shown = maskVin(vin, deps.redactVin);
+        throw new PolestarApiError(
+          'AUTHZ_VIN_UNAUTHORIZED',
+          `Vehicle ${shown} is not authorized for the active account; refusing local history access.`,
+          403,
+        );
+      }
+    }
     return {
       ok: true,
       vehicle: {
@@ -265,6 +284,8 @@ export interface DomainReading {
   text: string;
   /** The raw payload, when the caller asked for it or when there is no summary. */
   data?: Record<string, unknown> | undefined;
+  /** The unwrapped upstream payload (null when DATA_NOT_AVAILABLE), for callers building typed views. */
+  payload?: Record<string, unknown> | null | undefined;
   ageSeconds?: number | undefined;
 }
 
@@ -310,7 +331,7 @@ export async function readDomain(
   // A car that reports nothing is a normal answer, not a failure: the reading comes
   // back ok, carrying the shared absence sentence rather than an error.
   if (data === null) {
-    return { ok: true, reading: { vin: vehicle.vin, text: resultText(noData(vehicle, domain)) } };
+    return { ok: true, reading: { vin: vehicle.vin, text: resultText(noData(vehicle, domain)), payload: null } };
   }
 
   const nowMs = deps.nowMs?.() ?? Date.now();
@@ -331,6 +352,7 @@ export async function readDomain(
       vin: vehicle.vin,
       text: sections.join('\n'),
       ...(includeRaw ? { data } : {}),
+      payload: data,
       ...(observed !== undefined ? { ageSeconds: Math.max(0, Math.round((nowMs - observed) / 1000)) } : {}),
     },
   };

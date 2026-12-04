@@ -229,3 +229,72 @@ test('a timeout is surfaced immediately: it already spent the request deadline',
   );
   assert.equal(transport.calls.length, 1);
 });
+
+test('SWR refresh receiving HTTP 503 invokes onRefreshError, does not count as success, and backs off', async () => {
+  let now = 0;
+  let calls = 0;
+  const errors: Array<{ url: string; message: string; status?: number }> = [];
+  const inner = new RecordingTransport(() => {
+    calls += 1;
+    if (calls === 1) return ok({ data: { batteryChargeLevelPercentage: 50 } });
+    return { status: 503, headers: {}, body: '{"error":{"code":"UNAVAILABLE"}}' };
+  });
+  const cache = new CachingTransport(inner, {
+    now: () => now,
+    onRefreshError: (detail) => errors.push(detail),
+  });
+  const url = `${BASE}/v1/vehicles/YSMTEST22PL000001/telemetry/battery`;
+  await cache.fetch(url);
+  assert.equal(cache.stats.refreshes, 1);
+
+  // Expire entry (battery TTL is 30s) and trigger background refresh -> 503.
+  now = 31_000;
+  await cache.fetch(url);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2);
+  assert.equal(cache.stats.refreshes, 1, 'failed HTTP 503 must not count as a successful refresh');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]!.status, 503);
+
+  // Immediately calling again within the 5s backoff window must not hammer upstream.
+  now = 32_000;
+  await cache.fetch(url);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2, 'backoff suppresses repeat refresh storm');
+
+  // After backoff expires, refresh is attempted again.
+  now = 37_000;
+  await cache.fetch(url);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 3);
+});
+
+test('SWR refresh receiving HTTP 401 invokes onUnauthorized with the failed bearer token', async () => {
+  let now = 0;
+  let calls = 0;
+  const invalidated: Array<string | undefined> = [];
+  const inner = new RecordingTransport(() => {
+    calls += 1;
+    if (calls === 1) return ok({ data: { batteryChargeLevelPercentage: 50 } });
+    return { status: 401, headers: {}, body: '{"error":{"code":"UNAUTHORIZED"}}' };
+  });
+  const cache = new CachingTransport(inner, {
+    now: () => now,
+    onUnauthorized: (tok) => invalidated.push(tok),
+  });
+  const url = `${BASE}/v1/vehicles/YSMTEST22PL000001/telemetry/battery`;
+  await cache.fetch(url, { headers: { authorization: 'Bearer tok-old' } });
+  now = 31_000;
+  await cache.fetch(url, { headers: { authorization: 'Bearer tok-old' } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(invalidated, ['tok-old']);
+});
+
+test('CachingTransport evicts oldest entries when maxEntries is exceeded', async () => {
+  const inner = new RecordingTransport(() => ok({ data: {} }));
+  const cache = new CachingTransport(inner, { maxEntries: 2 });
+  await cache.fetch(`${BASE}/v1/vehicles/YSMTEST22PL000001/telemetry/battery`);
+  await cache.fetch(`${BASE}/v1/vehicles/YSMTEST22PL000002/telemetry/battery`);
+  await cache.fetch(`${BASE}/v1/vehicles/YSMTEST22PL000003/telemetry/battery`);
+  assert.equal(cache.stats.entries, 2);
+});

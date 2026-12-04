@@ -158,26 +158,21 @@ test('tools/list fits its budget and keeps one compact output schema on every to
     const listed = await standard.client.listTools();
     const extended = await withHistory.client.listTools();
 
-    // Wave 2 grew the default surface from 23 to 26 tools (list_vehicle_domains,
-    // get_charging_setup, get_departure_readiness) and the history surface from
-    // 26 to 36 (seven settings and analytics tools plus the trip, timeline and
-    // digest tools). The ceilings were re-measured rather than carried over:
-    // 34,723 bytes default and 50,420 with history. The default keeps 36,000 so
-    // a small description change does not trip the gate, and history keeps
-    // 55,000 for the same reason now that its ten tools are all present.
-    assert.equal(listed.tools.length, 26, 'the default surface is 26 tools after the wave 2 additions');
+    // Default surface is 28 tools (including get_fleet_status and plan_trip_range)
+    // and 38 with the ten opt-in history tools.
+    assert.equal(listed.tools.length, 28, 'the default surface is 28 tools');
     assert.ok(
-      extended.tools.length >= 36,
+      extended.tools.length >= 38,
       `history adds tools on top of the default surface, saw ${extended.tools.length}`,
     );
 
     assert.ok(
-      listed.bytes < 36_000,
-      `default tools/list result is ${listed.tools.length} tools at ${listed.bytes} bytes, budget is 36,000`,
+      listed.bytes < 40_000,
+      `default tools/list result is ${listed.tools.length} tools at ${listed.bytes} bytes, budget is 40,000`,
     );
     assert.ok(
-      extended.bytes < 55_000,
-      `history tools/list result is ${extended.tools.length} tools at ${extended.bytes} bytes, budget is 55,000`,
+      extended.bytes < 59_000,
+      `history tools/list result is ${extended.tools.length} tools at ${extended.bytes} bytes, budget is 59,000`,
     );
 
     for (const tool of [...listed.tools, ...extended.tools]) {
@@ -192,8 +187,8 @@ test('tools/list fits its budget and keeps one compact output schema on every to
     }
     const descriptionBytes = listed.tools.reduce((sum, tool) => sum + (tool.description?.length ?? 0), 0);
     assert.ok(
-      descriptionBytes < 6_500,
-      `default tool descriptions total ${descriptionBytes} bytes, ceiling is 6,500 (5,752 at 26 tools)`,
+      descriptionBytes < 7_500,
+      `default tool descriptions total ${descriptionBytes} bytes, ceiling is 7,500`,
     );
 
     // One shared schema, converted once per tool by the SDK. The point is that it

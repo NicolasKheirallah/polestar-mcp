@@ -12,7 +12,7 @@ import { buildCostLedger, type PriceSlot } from './cost-ledger.js';
 import { PolestarApiError } from './client.js';
 import { DOMAINS, findDomain } from './domains.js';
 import { ampLimitA, healthView, numberField, pendingAmpLimitA, targetSoc } from './domain-data.js';
-import { activeWarnings } from './format.js';
+import { activeWarnings, fromKm, maskVin } from './format.js';
 import { delegatedAccountArg, errorResult, text, vinArg, type ToolDeps, type VinArgs } from './tool-output.js';
 import { vehicleFor } from './vehicle-read.js';
 import type { ToolSpec } from './tools.js';
@@ -120,10 +120,26 @@ const RENDERERS: Record<string, (data: Payload) => Payload> = {
   location: (data) => ({
     ...pick(data, ['coordinate', 'heading', 'altitude', 'speed']),
   }),
-  exterior: (data) => keysEndingWith(data, /^(OPEN_STATUS|LOCK_STATUS|ALARM_STATUS)_/),
+  exterior: (data) =>
+    pick(data, [
+      'alarm',
+      'centralLock',
+      'tailgateLock',
+      'frontLeftDoor',
+      'frontRightDoor',
+      'rearLeftDoor',
+      'rearRightDoor',
+      'frontLeftWindow',
+      'frontRightWindow',
+      'rearLeftWindow',
+      'rearRightWindow',
+      'hood',
+      'tailgate',
+      'tankLid',
+    ]),
   health: (data) => ({
     ...pick(data, ['daysToService', 'distanceToServiceKm', 'engineHoursToService']),
-    ...keysEndingWith(data, /Warning$/),
+    ...keysEndingWith(data, /Warnings?$/),
   }),
   availability: (data) => pick(data, ['availabilityStatus', 'usageMode']),
   'parking-climatization': (data) => ({
@@ -171,12 +187,15 @@ const RENDERERS: Record<string, (data: Payload) => Payload> = {
   'parking-climate-timer': (data) => pick(data, ['parkingClimateTimers']),
   'charge-now': (data) => pick(data, ['syncedOverrideChargeTimer']),
   'charge-locations': (data) => pick(data, ['id', 'utc0', 'chargeLocations']),
+  'is-at-charge-location': (data) => pick(data, ['isAtChargeLocation']),
 };
 
-/** Render one recorded payload for display, with an all-keys fallback for a new Domain. */
+/** Render one recorded payload for display, with an all-keys fallback (minus raw vin) for a new Domain. */
 export function renderHistorySample(kind: string, name: string, data: Payload): Payload {
   const renderer = RENDERERS[`${kind}/${name}`] ?? RENDERERS[name];
-  return renderer !== undefined ? renderer(data) : { ...data };
+  if (renderer !== undefined) return renderer(data);
+  const { vin: _vin, ...rest } = data;
+  return rest;
 }
 
 /**
@@ -227,7 +246,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: HistoryArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-history');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-history', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         // The registry decides what a domain is, here as everywhere else. This
@@ -274,12 +293,24 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         const page = filtered.slice(offset, offset + limit);
         const more = filtered.length > offset + page.length;
         const body = recordsToText(page, spec.kind, spec.name);
-        if (!more) return text(body);
+        const envelopeVin = maskVin(vin, deps.redactVin);
+        const pageData = {
+          domain: `${spec.kind}/${spec.name}`,
+          total: filtered.length,
+          offset,
+          limit,
+          more,
+          records: page.map((record) => ({
+            observedAt: new Date(recordTimeMs(record)).toISOString(),
+            data: renderHistorySample(spec.kind, spec.name, recordOf(record.data) ?? {}),
+          })),
+        };
+        if (!more) return text(body, { vin: envelopeVin, data: pageData });
         const oldestShown = page.length > 0 ? new Date(recordTimeMs(page[page.length - 1]!)).toISOString() : undefined;
         const hint = oldestShown !== undefined
           ? `More records are available: pass offset=${offset + page.length} or before=${oldestShown} to page older records.`
           : 'More records are available: pass offset=0 to page older records.';
-        return text(`${body}\n${hint}`);
+        return text(`${body}\n${hint}`, { vin: envelopeVin, data: pageData });
       } catch (err) {
         return errorResult(err);
       }
@@ -295,7 +326,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: SinceArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-degradation');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-degradation', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
@@ -326,10 +357,12 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         const withRange = points.filter((p) => p.impliedFullRangeKm !== undefined);
         const first = withRange[0];
         const last = withRange[withRange.length - 1];
+        const rangeFactor = deps.units === 'mi' ? 0.621371 : 1;
+        const rangeUnit = deps.units === 'mi' ? 'mi' : 'km';
         const lines = [`${points.length} usable samples from ${new Date(firstPoint.observedAt).toISOString()} to ${new Date(lastPoint.observedAt).toISOString()} (${spanDays.toFixed(1)} days)`];
         if (first && last && withRange.length > 1) {
           lines.push(
-            `Implied full-charge range: ${first.impliedFullRangeKm} km → ${last.impliedFullRangeKm} km`,
+            `Implied full-charge range: ${fromKm(first.impliedFullRangeKm, deps.units)} → ${fromKm(last.impliedFullRangeKm, deps.units)}`,
           );
         }
         const withCapacity = points.filter((p) => p.impliedCapacityKwh !== undefined);
@@ -350,9 +383,12 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
             `A trend with an interval needs readings at 3 or more distinct charge levels; this series has ${distinctSocs}, so a slope would mostly restate the range estimate at one charge level.`,
           );
         } else {
-          const rangePoints = withRange.map((point) => ({ x: (point.observedAt - firstPoint.observedAt) / 86_400_000, y: point.impliedFullRangeKm! }));
+          const rangePoints = withRange.map((point) => ({
+            x: (point.observedAt - firstPoint.observedAt) / 86_400_000,
+            y: point.impliedFullRangeKm! * rangeFactor,
+          }));
           if (rangePoints.length >= 8) {
-            const rangeTrend = slopeLine('Implied full-charge range trend', rangePoints, seriesSpanDays, 'km');
+            const rangeTrend = slopeLine('Implied full-charge range trend', rangePoints, seriesSpanDays, rangeUnit);
             if (rangeTrend !== undefined) trendLines.push(...rangeTrend);
           } else {
             trendLines.push(`A range trend with an interval needs at least 8 usable range points; this series has ${rangePoints.length}.`);
@@ -370,10 +406,22 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         // A stride-thinned sample of the whole series (max 20 points), oldest points
         // included, so the agent can see the shape rather than only the tail.
         const stride = Math.max(1, Math.ceil(points.length / 20));
-        for (const point of points.filter((_, i) => i % stride === 0)) {
-          lines.push(`  ${new Date(point.observedAt).toISOString()} SoC ${point.socPct}% → implied ${point.impliedFullRangeKm ?? '?'} km / ${point.impliedCapacityKwh ?? '?'} kWh`);
+        const sampled = points.filter((_, i) => i % stride === 0);
+        for (const point of sampled) {
+          const renderedRange = point.impliedFullRangeKm !== undefined ? fromKm(point.impliedFullRangeKm, deps.units) : `? ${rangeUnit}`;
+          lines.push(`  ${new Date(point.observedAt).toISOString()} SoC ${point.socPct}% → implied ${renderedRange} / ${point.impliedCapacityKwh ?? '?'} kWh`);
         }
-        return text(lines.join('\n'));
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: {
+            sampleCount: points.length,
+            spanDays: Math.round(spanDays * 10) / 10,
+            firstObservedAt: new Date(firstPoint.observedAt).toISOString(),
+            lastObservedAt: new Date(lastPoint.observedAt).toISOString(),
+            units: deps.units,
+            points: sampled,
+          },
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -389,13 +437,18 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: SinceArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-sessions');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-sessions', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
         const samples = deps.store.batteryChronological(vin, sinceMs);
         const sessions = extractChargingSessions(samples);
-        if (sessions.length === 0) return text('No charging sessions in the recorded history.');
+        if (sessions.length === 0) {
+          return text('No charging sessions in the recorded history.', {
+            vin: maskVin(vin, deps.redactVin),
+            data: { count: 0, sessions: [] },
+          });
+        }
         const lines = [`${sessions.length} session(s):`];
         for (const s of sessions) {
           const coverage = s.sampleCount === 1
@@ -408,7 +461,10 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
             `• ${new Date(s.startedAt).toISOString()} to ${new Date(s.lastSeenAt).toISOString()} · ${coverage} · ${peak}${s.maxChargeLevelPct !== undefined ? ` · up to ${s.maxChargeLevelPct}%` : ''}`,
           );
         }
-        return text(lines.join('\n'));
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { count: sessions.length, sessions },
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -424,7 +480,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: CostArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-cost');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-cost', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
@@ -476,7 +532,10 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         if (ledger.problems.length > 0) lines.push(`Problems: ${ledger.problems.join('; ')}.`);
         if (ledger.missing.length > 0) lines.push(`Missing: ${ledger.missing.join('; ')}.`);
         lines.push('', `Assumptions: ${ledger.assumptions.join('; ')}.`);
-        return text(lines.join('\n'));
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { ...ledger },
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -492,7 +551,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: SinceArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-warnings');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-warnings', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
@@ -529,7 +588,10 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
           : `${changes} warning change(s) in ${samples.length} observations from ${firstAt} to ${lastAt}.`;
         lines.splice(1, 0, summary);
         lines.push('', caveat);
-        return text(lines.join('\n'));
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { observations: samples.length, changes, firstAt, lastAt },
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -545,7 +607,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: SinceArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-service');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-service', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         const healthRecords = deps.store.query(vin, 'telemetry', 'health', { newestFirst: false });
@@ -555,27 +617,32 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         }
         const seen = healthView(recordOf(latest.data) ?? {});
         const engineHours = numberField(recordOf(latest.data) ?? {}, 'engineHoursToService');
+        const distText = seen.distanceToServiceKm !== undefined ? fromKm(seen.distanceToServiceKm, deps.units) : 'n/a';
         const lines = [
-          `Service countdown as recorded ${new Date(recordTimeMs(latest)).toISOString()}: ${seen.daysToService ?? 'n/a'} days or ${seen.distanceToServiceKm ?? 'n/a'} km` +
+          `Service countdown as recorded ${new Date(recordTimeMs(latest)).toISOString()}: ${seen.daysToService ?? 'n/a'} days or ${distText}` +
             `${engineHours !== undefined ? ` (engine hours: ${engineHours})` : ''}.`,
         ];
         const lookbackDays = args?.days ?? 90;
         const sinceMs = (deps.nowMs?.() ?? Date.now()) - lookbackDays * 86_400_000;
         const odometerRecords = deps.store.query(vin, 'telemetry', 'odometer', { sinceMs, newestFirst: false });
         const rate = odometerRate(odometerRecords);
+        let distanceDays: number | undefined;
+        let earlierLimit: 'distance' | 'days' | undefined;
         if (rate.kmPerDay !== undefined && rate.kmPerDay > 0 && seen.distanceToServiceKm !== undefined) {
-          const distanceDays = seen.distanceToServiceKm / rate.kmPerDay;
+          distanceDays = seen.distanceToServiceKm / rate.kmPerDay;
           const daysUntil = seen.daysToService;
+          const ratePerDay = deps.units === 'mi' ? rate.kmPerDay * 0.621371 : rate.kmPerDay;
+          const rateUnit = deps.units === 'mi' ? 'mi/day' : 'km/day';
           lines.push(
-            `Odometer rate: ${oneDecimal(rate.kmPerDay)} km/day from ${rate.samples} reading(s) over ${Math.round(rate.spanDays ?? 0)} day(s)` +
+            `Odometer rate: ${oneDecimal(ratePerDay)} ${rateUnit} from ${rate.samples} reading(s) over ${Math.round(rate.spanDays ?? 0)} day(s)` +
               `${rate.resets > 0 ? `, with ${rate.resets} backward step(s) treated as resets and discarded` : ''}.`,
           );
           lines.push(
-            `At that rate ${seen.distanceToServiceKm} km lasts about ${Math.round(distanceDays)} days (${Math.round(distanceDays / 7)} weeks).`,
+            `At that rate ${distText} lasts about ${Math.round(distanceDays)} days (${Math.round(distanceDays / 7)} weeks).`,
           );
           if (daysUntil !== undefined) {
-            const earlier = distanceDays <= daysUntil ? 'distance' : 'days';
-            lines.push(`The days countdown says ${daysUntil} days (${Math.round(daysUntil / 7)} weeks); the ${earlier} limit arrives first.`);
+            earlierLimit = distanceDays <= daysUntil ? 'distance' : 'days';
+            lines.push(`The days countdown says ${daysUntil} days (${Math.round(daysUntil / 7)} weeks); the ${earlierLimit} limit arrives first.`);
           }
         } else {
           lines.push(
@@ -586,7 +653,17 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         lines.push(
           'Limits: the countdown is maintained by the car and may be calendar-based or mileage-based, which the payload does not say; engineHoursToService is reported on a battery-electric car and its meaning is unverified; the rate is a recent average and a long trip distorts it.',
         );
-        return text(lines.join('\n'));
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: {
+            daysToService: seen.daysToService ?? null,
+            distanceToServiceKm: seen.distanceToServiceKm ?? null,
+            kmPerDay: rate.kmPerDay ?? null,
+            estimatedDistanceDays: distanceDays !== undefined ? Math.round(distanceDays) : null,
+            earlierLimit: earlierLimit ?? null,
+            units: deps.units,
+          },
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -602,7 +679,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     annotations: { readOnlyHint: true },
     run: async (args: SinceArgs, ctx) => {
       try {
-        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-settings');
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-settings', { verifyOwnership: true });
         if (!found.ok) return found.result;
         const vin = found.vehicle.vin;
         const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
@@ -662,7 +739,10 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
           '',
           'The M2M API can serve a setting weeks after it changed, so a record time is when the value was observed, not necessarily when the owner changed it; use the pending lines for a change the car has not confirmed. Between records a setting may have changed and changed back unseen.',
         );
-        return text(lines.join('\n'));
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { hasRecords: any, readClockDated },
+        });
       } catch (err) {
         return errorResult(err);
       }

@@ -178,10 +178,19 @@ function* walk(dir) {
 
 /** Line numbers and rule names only, so output never echoes a secret value. */
 function matchedLines(content, re, allow) {
+  const actionShaPrefix = /uses:\s+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@$/;
+  const hex40 = /^[0-9a-f]{40}$/;
   const lines = [];
   let match;
   re.lastIndex = 0;
   while ((match = re.exec(content)) !== null) {
+    if (
+      re === OPAQUE_CREDENTIAL &&
+      hex40.test(match[0]) &&
+      actionShaPrefix.test(content.slice(Math.max(0, match.index - 100), match.index))
+    ) {
+      continue;
+    }
     if (!allow || !allow.test(match[0])) {
       lines.push(content.slice(0, match.index).split('\n').length);
     }

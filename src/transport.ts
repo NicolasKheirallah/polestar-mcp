@@ -6,6 +6,8 @@ export interface TransportRequest {
   method?: string;
   headers?: Record<string, string>;
   body?: string;
+  /** Optional per-request deadline cap in ms, clamped to HttpTransport's own timeoutMs. */
+  timeoutMs?: number;
 }
 
 export interface TransportResponse {
@@ -52,9 +54,11 @@ export class HttpTransport implements Transport {
     // Without a deadline one hung Polestar connection blocks forever, and since
     // token requests are single-flight it would wedge every caller queued behind
     // it too. AbortSignal.timeout needs no manual cleanup.
+    const effectiveTimeoutMs =
+      request.timeoutMs !== undefined ? Math.max(1, Math.min(this.timeoutMs, request.timeoutMs)) : this.timeoutMs;
     const init: RequestInit = {
       method: request.method ?? 'GET',
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     };
     if (request.headers !== undefined) init.headers = request.headers;
     if (request.body !== undefined) init.body = request.body;
@@ -67,7 +71,7 @@ export class HttpTransport implements Transport {
       const timedOut = name === 'TimeoutError' || name === 'AbortError';
       throw new TransportError(
         timedOut
-          ? `Request to ${url} did not complete within ${this.timeoutMs}ms.`
+          ? `Request to ${url} did not complete within ${effectiveTimeoutMs}ms.`
           : `Network request to ${url} failed.`,
         timedOut ? 'timeout' : 'network',
       );
@@ -77,7 +81,7 @@ export class HttpTransport implements Transport {
       const value = res.headers.get(name);
       if (value !== null) headers[name] = value;
     }
-    return { status: res.status, body: await this.readBody(url, res), headers };
+    return { status: res.status, body: await this.readBody(url, res, effectiveTimeoutMs), headers };
   }
 
   /**
@@ -91,7 +95,7 @@ export class HttpTransport implements Transport {
    * mapping live in other modules and a new kind would be a cross-owner change.
    * The practical cost is one bounded retry on a GET before the failure surfaces.
    */
-  private async readBody(url: string, res: Response): Promise<string> {
+  private async readBody(url: string, res: Response, timeoutMs: number): Promise<string> {
     const declared = Number(res.headers.get('content-length'));
     if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
       await res.body?.cancel().catch(() => undefined);
@@ -120,7 +124,7 @@ export class HttpTransport implements Transport {
       const timedOut = name === 'TimeoutError' || name === 'AbortError';
       throw new TransportError(
         timedOut
-          ? `Request to ${url} did not complete within ${this.timeoutMs}ms.`
+          ? `Request to ${url} did not complete within ${timeoutMs}ms.`
           : `Network request to ${url} failed while reading the response body.`,
         timedOut ? 'timeout' : 'network',
       );

@@ -22,6 +22,7 @@ __pycache__/
 # real identifiers while investigating a bug, so they stay untracked by policy.
 .unlazy/
 anti-slop/
+analysis/
 
 # npm cache used when the sandbox blocks ~/.npm (see CI).
 .npm-cache/

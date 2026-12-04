@@ -4,35 +4,68 @@ import { homedir } from 'node:os';
 import { realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createMcpHandler, McpServer, ProtocolError, ProtocolErrorCode, ResourceTemplate } from "@modelcontextprotocol/server";
+import { McpServer, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { createStdioInputFilter } from './stdio-filter.js';
-import { toNodeHandler } from "@modelcontextprotocol/node";
-import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { TokenProvider } from './auth.js';
 import { BudgetMeter, MinuteWindowMeter } from './budget.js';
 import { CachingTransport } from './caching-transport.js';
 import { PolestarClient } from './client.js';
 import { collectScopes, DOMAINS } from './domains.js';
 import { createSubscriptionPoller, type SubscriptionDeps, type SubscriptionPoller } from './subscriptions.js';
-import { bearerMatches, decideBind, decideHttpRequest, forbiddenBody, unauthenticatedBody, type BindSuccess } from './bind.js';
+import type { BindSuccess } from './bind.js';
 import { domainToolSpecs } from './domain-tools.js';
 import { aggregateToolSpecs } from './aggregate-tools.js';
 import { advisorToolSpecs } from './advisor-tools.js';
-import { historyToolNames, historyToolSpecs } from './history-tools.js';
-import { extraHistoryToolNames, extraHistoryToolSpecs } from './extra-history-tools.js';
+import { historyToolSpecs } from './history-tools.js';
+import { extraHistoryToolSpecs } from './extra-history-tools.js';
 import { systemToolSpecs } from './system-tools.js';
 import { registerTools, toolNames, type ToolSpec } from './tools.js';
 import { accountIdLooksLikeClientId, InvalidConfigError, KNOWN_ENV_VARIABLES, loadConfig, loadEnvFileInto, unknownEnvFatal, unknownEnvVariables, type Config } from './config.js';
 import { HistorySampler, SAMPLED_DOMAINS } from './sampler.js';
 import { HistoryStore } from './history.js';
-import { readDomain } from './vehicle-read.js';
 import { valueObservedAtMs } from './domain-data.js';
-import { z } from 'zod';
 import { FixtureTransport, HttpTransport, type Transport } from './transport.js';
 import { RetryingTransport } from './retrying-transport.js';
-import { maskFailureResult, resultText, type ToolDeps } from './tool-output.js';
-import { maskVin, maskVinsInText, type Units } from './format.js';
+import { maskFailureResult, type ToolDeps } from './tool-output.js';
+import { maskVinsInText } from './format.js';
+import {
+  completeVehicleResource,
+  listVehicleResources,
+  readVehicleResource,
+  registerResources,
+  type VehicleResource,
+} from './resources.js';
+import {
+  buildInstructions,
+  promptSpecs,
+  registerPrompts,
+  type InstructionsInput,
+  type PromptSpec,
+} from './prompts.js';
+import {
+  createFetchHandlerForServer,
+  createHttpHandlerForServer,
+  MAX_HTTP_REQUEST_BYTES,
+  payloadTooLargeBody,
+  serveHttpListener,
+  type HttpHandlerOptions,
+} from './http.js';
+
+export {
+  buildInstructions,
+  completeVehicleResource,
+  listVehicleResources,
+  MAX_HTTP_REQUEST_BYTES,
+  payloadTooLargeBody,
+  promptSpecs,
+  readVehicleResource,
+  type HttpHandlerOptions,
+  type InstructionsInput,
+  type PromptSpec,
+  type VehicleResource,
+};
 
 const require = createRequire(import.meta.url);
 const PKG_VERSION: string = require('../package.json').version;
@@ -125,11 +158,15 @@ export function buildEngine(env: NodeJS.ProcessEnv): Engine {
   // and every retry. The cache now wraps the retry layer instead of owning it.
   // Fixture reads stay unmetered and retry-free: they spend no quota.
   const inner: Transport = config.fixturesDir ? base : new RetryingTransport(base, { budget, minute });
+  let tokenProviderRef: TokenProvider | undefined;
   const cache = new CachingTransport(inner, {
     onRefreshError: ({ url, message }) => {
       // A stale entry that cannot be refreshed is worth a line on stderr even
       // without debug on: the caller was served an answer it cannot tell is old.
       log(refreshFailureLine(url, message, config.redactVin));
+    },
+    onUnauthorized: (failedToken) => {
+      tokenProviderRef?.invalidate(failedToken);
     },
     disabled: config.cacheDisabled || (config.fixturesDir !== undefined && store === undefined),
   });
@@ -142,6 +179,7 @@ export function buildEngine(env: NodeJS.ProcessEnv): Engine {
     clientSecret: config.clientSecret,
     scopes: config.scopes ?? collectScopes(),
   });
+  tokenProviderRef = tokenProvider;
   const client = new PolestarClient(tokenProvider, transport, {
     baseUrl: config.baseUrl,
     accountId: config.accountId,
@@ -161,20 +199,30 @@ export function buildEngine(env: NodeJS.ProcessEnv): Engine {
           onDomainRead: ({ vin, kind, name, data, metaEventId }) => {
             // observedAt is when this process made the read; valueObservedAt is
             // the car's own clock from the payload, so a fixture captured months
-            // ago is not presented as a sample taken today. Optional: a payload
-            // without a timestamp records only the read clock.
-            store.append(vin, kind, name, { observedAt: Date.now(), valueObservedAt: valueObservedAtMs(data), metaEventId, data });
+            // ago is not presented as a sample taken today. A local disk error
+            // must not abort an already-succeeded live API read.
+            try {
+              store.append(vin, kind, name, { observedAt: Date.now(), valueObservedAt: valueObservedAtMs(data), metaEventId, data });
+            } catch (err) {
+              const detail = maskVinsInText(err instanceof Error ? err.message : String(err), config.redactVin);
+              log(`history append failed for ${kind}/${name}: ${detail}`);
+            }
           },
         }),
   });
 
   let sampler: HistorySampler | undefined;
   if (store) {
+    const domainsToSample = config.sampleDomains !== undefined
+      ? config.sampleDomains
+          .map((name) => DOMAINS.find((d) => d.name === name))
+          .filter((d): d is (typeof DOMAINS)[number] => d !== undefined)
+      : SAMPLED_DOMAINS;
     sampler = new HistorySampler(
       client,
       budget,
       async (vin) => {
-        for (const domain of SAMPLED_DOMAINS) {
+        for (const domain of domainsToSample) {
           if (domain.name === 'location' && !config.allowLocation) continue;
           await client.domain(vin, domain.kind, domain.name).catch(() => undefined);
         }
@@ -251,25 +299,30 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
   // they sent every agent to a `get_security_status` that was never registered.
   // Built once: the instructions below name the aggregates, and rebuilding the
   // registry inside that string meant one surface carried two copies of it.
-  const aggregates = aggregateToolSpecs(deps);
+  const includeCore = engine.config.toolsets.includes('core');
+  const includeDomains = engine.config.toolsets.includes('domains');
+  const includeHistory = engine.config.toolsets.includes('history');
+  const aggregates = includeCore ? aggregateToolSpecs(deps) : [];
   const store = engine.store;
   const specs: ToolSpec[] = [
-    ...domainToolSpecs(deps),
+    ...(includeDomains ? domainToolSpecs(deps) : []),
     ...aggregates,
-    ...advisorToolSpecs(deps),
-    ...systemToolSpecs({
-      ...deps,
-      budget: engine.budget,
-      minute: engine.minute,
-      cacheStats: engine.cacheStats,
-      tokenExpiresAt: () => engine.tokenProvider.expiresAt(),
-      fixtureMode: engine.config.fixturesDir !== undefined,
-      ...(engine.sampler === undefined ? {} : { sampler: engine.sampler }),
-    }),
+    ...(includeCore ? advisorToolSpecs(deps) : []),
+    ...(includeCore
+      ? systemToolSpecs({
+          ...deps,
+          budget: engine.budget,
+          minute: engine.minute,
+          cacheStats: engine.cacheStats,
+          tokenExpiresAt: () => engine.tokenProvider.expiresAt(),
+          fixtureMode: engine.config.fixturesDir !== undefined,
+          ...(engine.sampler === undefined ? {} : { sampler: engine.sampler }),
+        })
+      : []),
     // Three derived history tools read only the local store: trips, a
     // cross-domain timeline and the weekly digest. They need the same store
     // and the location switch the aggregate reads honour.
-    ...(store === undefined
+    ...(store === undefined || !includeHistory
       ? []
       : [
           ...historyToolSpecs({ ...deps, store }),
@@ -291,11 +344,11 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
     domainCount: DOMAINS.length,
     budgetLimit: engine.config.budgetLimit,
     minuteLimit: engine.minute.snapshot().limit,
-    history: store !== undefined,
+    history: store !== undefined && includeHistory,
     units: engine.config.units,
     delegated: engine.config.delegatedAccounts.length > 0,
   });
-  const prompts = promptSpecs({ history: store !== undefined, redactVin: engine.config.redactVin });
+  const prompts = promptSpecs({ history: store !== undefined && includeHistory, redactVin: engine.config.redactVin });
 
   const server = new McpServer(
     { name: 'polestar-mcp', version: PKG_VERSION },
@@ -329,13 +382,23 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
   // parameters instead of a closure. It is created here, by the same object that
   // closes it, rather than inside the resource registration: the thing that
   // starts a timer owns stopping it.
-  const subscriptions = createSubscriptionPoller({
-    read: (vin, kind, name) => engine.client.domain(vin, kind, name),
-    budget: engine.budget,
-    notify: (uri) => server.server.sendResourceUpdated({ uri }),
-    log: engine.log,
-    ...(options.pollerClock ?? {}),
-  });
+  const subscriptions: SubscriptionPoller = subscriptionsAllowed
+    ? createSubscriptionPoller({
+        read: (vin, kind, name) => engine.client.domain(vin, kind, name),
+        budget: engine.budget,
+        notify: (uri) => server.server.sendResourceUpdated({ uri }),
+        log: engine.log,
+        ...(options.pollerClock ?? {}),
+      })
+    : {
+        size: 0,
+        async subscribe() {
+          throw new ProtocolError(ProtocolErrorCode.MethodNotFound, "Resource subscriptions are disabled in stateless HTTP mode.");
+        },
+        unsubscribe() {},
+        async pollOnce() {},
+        stop() {},
+      };
 
   registerResources(server, engine, deps, subscriptions, subscriptionsAllowed);
   registerPrompts(server, prompts);
@@ -356,410 +419,38 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
       subscriptions.unsubscribe(uri);
     },
     async close() {
-      // The poller stops before the session: a timer that outlives the server it
-      // notifies would try to send on a closed transport.
       subscriptions.stop();
       await server.close();
     },
   };
 }
 
-const RESOURCE_KINDS = ['telemetry', 'charging'] as const;
-type ResourceKind = (typeof RESOURCE_KINDS)[number];
-
-function domainsOf(kind: ResourceKind): string[] {
-  return DOMAINS.filter((d) => d.kind === kind).map((d) => d.name);
-}
-
-/**
- * A vehicle's display label in resource text: the configured owner label when
- * one exists, otherwise the VIN itself, masked when POLESTAR_REDACT_VIN is on.
- *
- * The resource URI keeps the raw VIN and is the documented exception. It is not
- * cosmetic: `resolveVin` feeds the URI's VIN segment back through the client, so
- * masking the URI would make every listed resource unreadable and unsubscribable,
- * which is worse than a narrow, stated exception.
- */
-function resourceLabel(vin: string, deps: ToolDeps): string {
-  const label = deps.vehicleLabels[vin.toUpperCase()];
-  return label !== undefined ? label : maskVin(vin, deps.redactVin);
-}
-
-export interface VehicleResource {
-  uri: string;
-  name: string;
-  description: string;
-  mimeType: string;
-}
-
-type ResourceVariables = Record<string, string | string[] | undefined>;
-
-/**
- * Every Domain of a kind for every vehicle the credential can reach.
- *
- * This used to slice to the first ten VINs with no cursor and no marker, so a
- * fleet credential silently saw 10 of its 12 cars and the listing looked complete.
- * There is no cursor in the SDK's resource listing callback, so the honest answer
- * is all of them; a failure to list vehicles is an error, not an empty array that
- * looks like "you own no cars".
- */
-export async function listVehicleResources(engine: Engine, deps: ToolDeps, kind: ResourceKind): Promise<VehicleResource[]> {
-  const vins = await engine.client.vehicles();
-  return vins.flatMap((vin) => {
-    const label = resourceLabel(vin, deps);
-    return domainsOf(kind).map((domain) => ({
-      uri: `polestar://vehicle/${vin}/${kind}/${domain}`,
-      name: `${domain} (${label})`,
-      description: `${kind}/${domain} for vehicle ${label}`,
-      mimeType: 'text/plain',
-    }));
-  });
-}
-
-/** Completion values for a resource template variable; VINs obey POLESTAR_REDACT_VIN. */
-export async function completeVehicleResource(
+export function createHttpHandler(
   engine: Engine,
-  deps: ToolDeps,
-  kind: ResourceKind,
-  variable: 'vin' | 'domain',
-  value: string,
-): Promise<string[]> {
-  if (variable === 'domain') {
-    return domainsOf(kind).filter((d) => d.includes(value.toLowerCase())).slice(0, 20);
-  }
-  let vins: string[];
-  try {
-    vins = await engine.client.vehicles();
-  } catch {
-    return [];
-  }
-  return vins
-    .map((vin) => maskVin(vin, deps.redactVin))
-    .filter((vin) => vin.toLowerCase().includes(value.toLowerCase()))
-    .slice(0, 20);
+  bind: BindSuccess,
+  options: HttpHandlerOptions = {},
+): (req: IncomingMessage, res: ServerResponse) => void {
+  return createHttpHandlerForServer(engine, bind, () => createMcpServer(engine, { subscriptions: false }).server, options);
 }
 
-/**
- * One resource read: the same read the matching get_* tool performs, so a
- * resource gains the age header, the owner label, the redaction and the
- * delegation check instead of a second, smaller implementation.
- *
- * An unknown Domain is a protocol error rather than content: answering with a
- * text block made a typo look like a successful read whose text happened to say
- * "Unknown domain", which no client can branch on.
- */
-export async function readVehicleResource(
-  deps: ToolDeps,
-  kind: ResourceKind,
-  uri: URL,
-  variables: ResourceVariables,
-): Promise<{ contents: Array<{ uri: string; text: string; mimeType: string }> }> {
-  const rawVin = variables.vin;
-  let vin: string;
-  try {
-    vin = decodeURIComponent(String(Array.isArray(rawVin) ? rawVin[0] ?? '' : rawVin ?? ''));
-  } catch {
-    // A malformed percent escape is the caller's invalid argument, not an
-    // internal failure: the subscription path already answers -32602 for the
-    // same input, and the read path must not turn it into -32603.
-    throw new ProtocolError(
-      ProtocolErrorCode.InvalidParams,
-      'The VIN segment of the resource URI has invalid percent-encoding.',
-    );
-  }
-  const domain = String(Array.isArray(variables.domain) ? variables.domain[0] ?? '' : variables.domain ?? '');
-  const spec = DOMAINS.find((d) => d.kind === kind && d.name === domain);
-  if (!spec) {
-    const exception =
-      deps.redactVin
-        ? ' Resource names, descriptions and completions are masked because POLESTAR_REDACT_VIN is on; the resource URI keeps the raw VIN as the documented exception.'
-        : '';
-    throw new ProtocolError(
-      ProtocolErrorCode.InvalidParams,
-      `Unknown ${kind} domain ${JSON.stringify(domain)}. Use one of the resource domains listed in resources/list.${exception}`,
-    );
-  }
-  const outcome = await readDomain(deps, spec, vin === '' ? {} : { vin }, undefined);
-  const body = outcome.ok ? outcome.reading.text : resultText(outcome.result);
-  // A failed resource read renders the same failure text a tool would, so it
-  // gets the same redaction: an upstream message or a caller-supplied VIN can
-  // reach this surface too.
-  return {
-    contents: [{ uri: uri.href, text: outcome.ok ? body : maskVinsInText(body, deps.redactVin), mimeType: 'text/plain' }],
-  };
-}
-
-function registerResources(
-  server: McpServer,
+/** Web Fetch handler for edge and serverless runtimes (Cloudflare Workers, Deno, Bun). */
+export function createFetchHandler(
   engine: Engine,
-  deps: ToolDeps,
-  subscriptions: SubscriptionPoller,
-  subscriptionsAllowed: boolean,
-): void {
-  for (const kind of RESOURCE_KINDS) {
-    server.registerResource(
-      `Vehicle ${kind} domains`,
-      new ResourceTemplate(`polestar://vehicle/{vin}/${kind}/{domain}`, {
-        list: async () => ({ resources: await listVehicleResources(engine, deps, kind) }),
-        complete: {
-          vin: (value: string) => completeVehicleResource(engine, deps, kind, 'vin', value),
-          domain: (value: string) => completeVehicleResource(engine, deps, kind, 'domain', value),
-        },
-      }),
-      { description: `Live ${kind} for one vehicle and domain, humanized. The URI keeps the raw VIN.`, mimeType: 'text/plain' },
-      (uri, variables) => readVehicleResource(deps, kind, uri, variables as ResourceVariables),
-    );
-  }
-
-  // Registered only where a subscription can actually outlive the request. The
-  // capability above is the other half of the same answer, so a client learns
-  // this from the handshake rather than from a subscription that never fires.
-  if (!subscriptionsAllowed) return;
-  server.server.setRequestHandler('resources/subscribe', async (request: { params: { uri: string } }) => {
-    // A bad URI or a full subscription set throws a JSON-RPC invalid-params
-    // error; it used to start a timer that polled nothing forever.
-    await subscriptions.subscribe(request.params.uri);
-    return {};
-  });
-  server.server.setRequestHandler('resources/unsubscribe', async (request: { params: { uri: string } }) => {
-    subscriptions.unsubscribe(request.params.uri);
-    return {};
-  });
-}
-
-/**
- * What the initialize result tells the model about this process.
- *
- * Every sentence has to be true of the surface that registered it: the history
- * sentence appears only with a history store, units follow POLESTAR_UNITS, the
- * delegation sentence appears only when the operator configured accounts, and the
- * requestId promise is conditional because a locally minted failure carries none.
- * `vin` is described as optional rather than telling every caller to start with
- * list_vehicles, which forced a live call on a single-car credential.
- */
-export interface InstructionsInput {
-  aggregates: readonly string[];
-  domainCount: number;
-  budgetLimit: number;
-  minuteLimit: number;
-  history: boolean;
-  units: Units;
-  delegated: boolean;
-}
-
-export function buildInstructions(input: InstructionsInput): string {
-  return [
-    'Polestar Data Portal (M2M) is READ-ONLY: every tool is a GET, no command is sent to the car.',
-    'A vin argument is optional when the credential sees exactly one vehicle; list_vehicles names the vehicles this credential can reach.',
-    'Domain data is reported by the car, not by the API: fields are absent when unreported, and a whole domain can answer DATA_NOT_AVAILABLE. That is normal, not an error.',
-    `Prefer ${input.aggregates.join(' or ')} over the ${input.domainCount} individual domain reads; every live call spends a shared allowance of ${input.budgetLimit.toLocaleString('en-US')} calls/day and ${input.minuteLimit}/minute, and polestar_status reports what is left.`,
-    'Every payload carries an age: charging configuration can be days old while telemetry is minutes old, so read the age before treating a value as current.',
-    ...(input.history
-      ? [`History tools (${[...historyToolNames, ...extraHistoryToolNames].join(', ')}) answer from the local history store and are empty until a read has been recorded.`]
-      : []),
-    `Distances are rendered in ${input.units === 'mi' ? 'miles' : 'kilometres'}.`,
-    ...(input.delegated
-      ? ["A delegated_account_id from POLESTAR_DELEGATED_ACCOUNT_IDS reads that account's shared vehicles for one call."]
-      : []),
-    'Failures return structured JSON with a code and httpStatus, plus requestId when the upstream sent one; quote it only then.',
-  ].join(' ');
-}
-
-/** One prompt as a value: the same array is what the server registers and what a test renders. */
-export interface PromptSpec {
-  name: string;
-  title: string;
-  description: string;
-  argsSchema: z.ZodRawShape;
-  build(args: Record<string, unknown> | undefined): {
-    messages: Array<{ role: 'user'; content: { type: 'text'; text: string } }>;
-  };
-}
-
-/**
- * The prompt surface for one running configuration.
- *
- * `battery-health-report` is built only when the history tools are, because a
- * default start used to register a prompt telling the model to call two tools
- * that were never registered.
- */
-export function promptSpecs(options: { history: boolean; redactVin?: boolean }): PromptSpec[] {
-  const first = (value: unknown): string | undefined => (Array.isArray(value) ? (value[0] as string | undefined) : typeof value === 'string' ? value : undefined);
-  const message = (text: string) => ({ messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }] });
-  // A caller-supplied VIN lands in the transcript through the prompt message, so
-  // it follows the same redaction rule as tool results instead of echoing it.
-  const shownVin = (value: unknown): string | undefined => {
-    const vin = first(value);
-    return vin === undefined ? undefined : maskVinsInText(vin, options.redactVin === true);
-  };
-
-  const specs: PromptSpec[] = [
-    {
-      name: 'car-status',
-      title: 'Car status briefing',
-      description: 'A one-glance briefing: charge, range, security, and anything needing attention.',
-      argsSchema: { vin: z.string().optional() },
-      build(args) {
-        const vin = shownVin(args?.vin);
-        return message(
-          `Give me a status briefing for my Polestar${vin ? ` (VIN ${vin})` : ''}. Use get_car_status, then is_car_secure, then get_needs_attention, and finish with a two-line summary plus anything that needs action.`,
-        );
-      },
-    },
-    {
-      name: 'charge-plan',
-      title: 'Cheapest charge plan',
-      description: 'Plan the cheapest charging hours for tonight given spot prices.',
-      argsSchema: { vin: z.string().optional(), prices: z.string().optional() },
-      build(args) {
-        const vin = shownVin(args?.vin);
-        const prices = first(args?.prices);
-        return message(
-          `I want to charge my Polestar as cheaply as possible tonight${vin ? ` (VIN ${vin})` : ''}. Spot prices from my tariff provider: ${prices ?? 'ask me for hourly prices as {"startsAt": ISO, "price": number} pairs before planning'}. Call plan_cheapest_charge with these prices and present the result as a simple schedule with estimated cost.`,
-        );
-      },
-    },
-  ];
-
-  if (options.history) {
-    specs.push({
-      name: 'battery-health-report',
-      title: 'Battery health report',
-      description: 'Degradation and charging-session report from recorded history.',
-      argsSchema: { vin: z.string().optional() },
-      build(args) {
-        const vin = shownVin(args?.vin);
-        return message(
-          `Report on my Polestar's battery health${vin ? ` (VIN ${vin})` : ''}: call get_degradation_report and get_charging_sessions, summarize the implied capacity trend, and say clearly whether there is enough history to conclude anything.`,
-        );
-      },
-    });
-  }
-  return specs;
-}
-
-function registerPrompts(server: McpServer, specs: readonly PromptSpec[]): void {
-  for (const spec of specs) {
-    server.registerPrompt(
-      spec.name,
-      { title: spec.title, description: spec.description, argsSchema: z.object(spec.argsSchema) },
-      (args) => spec.build(args as Record<string, unknown> | undefined),
-    );
-  }
-}
-
-/**
- * Upper bound on one JSON-RPC request body in HTTP mode, 4 MiB.
- *
- * A JSON-RPC tool call is a VIN, a domain name and sometimes an hourly price
- * array; 4 MiB is far above the largest legitimate call and matches the SDK
- * transport's own default. The limit is pinned here so it is an explicit,
- * documented number rather than an inherited one, and so an oversized body is a
- * clear JSON error instead of a slow buffer.
- */
-export const MAX_HTTP_REQUEST_BYTES = 4 * 1024 * 1024;
-
-/** The 413 body an oversized request gets: the same JSON-RPC error shape a client parses elsewhere. */
-export function payloadTooLargeBody(limitBytes: number = MAX_HTTP_REQUEST_BYTES): string {
-  return JSON.stringify({
-    jsonrpc: '2.0',
-    id: null,
-    error: {
-      code: -32000,
-      message: `Payload Too Large: one request body must not exceed ${limitBytes} bytes.`,
-    },
-  });
-}
-
-/**
- * The HTTP request gate for one bound listener: Host, Origin and bearer token,
- * all decided from headers before the transport reads a byte of the body.
- *
- * Exported because the guards have to be exercised over a real socket in a way
- * `decideHttpRequest` alone cannot prove: this is the function the listener
- * actually installs first.
- */
-/** Optional per-listener limits; production uses the constants, a test may lower them. */
-export interface HttpHandlerOptions {
-  maxRequestBytes?: number;
-}
-
-export function createHttpHandler(engine: Engine, bind: BindSuccess, options: HttpHandlerOptions = {}): (req: IncomingMessage, res: ServerResponse) => void {
-  const token = bind.token;
-  const maxRequestBytes = options.maxRequestBytes ?? MAX_HTTP_REQUEST_BYTES;
-  const handler = createMcpHandler(
-    () => createMcpServer(engine, { subscriptions: false }).server,
-    { legacy: 'stateless', maxRequestBodySize: maxRequestBytes },
-  );
-  const nodeHandler = toNodeHandler(handler, {
-    maxRequestBodySize: maxRequestBytes,
-    onerror: (err) => engine.log(`HTTP adapter failure: ${err.message}`),
-  });
-  return (req: IncomingMessage, res: ServerResponse) => {
-    const guard = decideHttpRequest({
-      boundHost: bind.host,
-      allowedOrigins: engine.config.httpAllowedOrigins,
-      hostHeader: req.headers.host,
-      originHeader: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
-    });
-    if (!guard.ok) {
-      res.writeHead(403, { 'content-type': 'application/json' }).end(forbiddenBody(guard.message));
-      return;
-    }
-    if (token !== undefined && !bearerMatches(typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined, token)) {
-      res.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer' }).end(unauthenticatedBody());
-      return;
-    }
-    // An oversized body is refused from its declared length alone, so a 5 MB
-    // call costs one header parse instead of a buffer. A chunked body declares
-    // no length; the transport's own cap below stops that read at the same
-    // bound. Both answers are 413 with a JSON-RPC error body.
-    const declared = Number(req.headers['content-length']);
-    if (Number.isFinite(declared) && declared > maxRequestBytes) {
-      res.writeHead(413, { 'content-type': 'application/json', connection: 'close' }).end(payloadTooLargeBody(maxRequestBytes));
-      return;
-    }
-    // Serving goes through the SDK's handler entry, which owns both eras: a
-    // legacy 2025 request is answered per request by a fresh surface (the
-    // stateless idiom this mode has always used), and a modern 2026-07-28
-    // request is served with its per-request envelope. One surface per request
-    // is deliberate and measured: createMcpServer costs median 0.19 ms / p95
-    // 1.10 ms, and a whole initialize POST median 0.48 ms / p95 1.74 ms, so the
-    // fresh instance is cheap next to the protocol exchange. The handler itself
-    // is created once per server, because it owns the modern stream router.
-    // The adapter's Node types require a defined method; Node always sets one
-    // for a request it hands to a listener, and the adapter only needs the
-    // shape it reads.
-    void nodeHandler(
-      req as unknown as Parameters<typeof nodeHandler>[0],
-      res as unknown as Parameters<typeof nodeHandler>[1],
-    ).catch((err: unknown) => {
-      engine.log(`HTTP request failed: ${err instanceof Error ? err.message : err}`);
-      if (!res.headersSent) res.writeHead(500).end();
-    });
-  };
+  bind: BindSuccess,
+  options: HttpHandlerOptions = {},
+): (request: Request) => Promise<Response> {
+  return createFetchHandlerForServer(engine, bind, () => createMcpServer(engine, { subscriptions: false }).server, options);
 }
 
 /** Serve the same MCP surface over Streamable HTTP (stateless mode). */
 async function serveHttp(engine: Engine, port: number): Promise<void> {
-  // The rule lives in bind.ts as a function so it can be tested without opening
-  // a socket: binding a location-reading server to a routable address with no
-  // token must be refused before anything listens.
-  const bind = decideBind({ host: engine.config.httpHost, token: engine.config.httpToken });
-  if (!bind.ok) throw new Error(bind.reason);
-  const { host } = bind;
-  const guarded = createHttpServer(createHttpHandler(engine, bind));
-  if (bind.token !== undefined) engine.log('HTTP mode: Authorization: Bearer <POLESTAR_HTTP_TOKEN> required');
-  const origins = engine.config.httpAllowedOrigins;
-  engine.log(
-    origins.length === 0
-      ? 'HTTP mode: Origin must match the request host; set POLESTAR_HTTP_ALLOWED_ORIGINS to admit a browser client'
-      : `HTTP mode: allowed origins ${origins.join(', ')}`,
+  await serveHttpListener(
+    engine,
+    port,
+    () => createMcpServer(engine, { subscriptions: false }).server,
+    () => startSampler(engine),
+    installShutdown,
   );
-  await new Promise<void>((resolveListen) => guarded.listen(port, host, resolveListen));
-  startSampler(engine);
-  installShutdown(async () => { engine.sampler?.stop(); guarded.close(); }, engine.log);
-  engine.log(`HTTP mode: http://${host}:${port} (stateless; tools, resources and prompts; no subscriptions)`);
 }
 
 /**
@@ -869,16 +560,18 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
     for (const candidate of secretsFileCandidates(env)) {
       if (loadEnvFileInto(candidate, env)) {
         console.error(`[polestar-mcp] loaded local environment from ${candidate}`);
-        // The file holds a live client secret. On a shared machine mode 0644
-        // means anyone who can read the home directory can mint tokens; the
-        // server cannot fix the filesystem quietly, so it says so.
-        try {
-          const mode = statSync(candidate).mode & 0o777;
-          if (mode & 0o077) {
-            console.error(`[polestar-mcp] WARNING: ${candidate} is readable/writable by group or others (mode ${mode.toString(8)}). Run: chmod 600 "${candidate}"`);
+        // The file holds a live client secret. On a shared POSIX machine mode
+        // 0644 means anyone who can read the home directory can mint tokens;
+        // skip on win32 where Node reports 0666 for writable files.
+        if (process.platform !== 'win32') {
+          try {
+            const mode = statSync(candidate).mode & 0o777;
+            if (mode & 0o077) {
+              console.error(`[polestar-mcp] WARNING: ${candidate} is readable/writable by group or others (mode ${mode.toString(8)}). Run: chmod 600 "${candidate}"`);
+            }
+          } catch {
+            /* unreadable stat is not worth failing startup over */
           }
-        } catch {
-          /* unreadable stat is not worth failing startup over */
         }
         break;
       }

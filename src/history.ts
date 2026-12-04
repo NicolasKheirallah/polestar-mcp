@@ -1,4 +1,17 @@
-import { mkdirSync, appendFileSync, chmodSync, readFileSync, existsSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import {
+  mkdirSync,
+  appendFileSync,
+  chmodSync,
+  readFileSync,
+  existsSync,
+  statSync,
+  writeFileSync,
+  renameSync,
+  unlinkSync,
+  openSync,
+  readSync,
+  closeSync,
+} from 'node:fs';
 import path from 'node:path';
 import { batteryView, isChargingStatus } from './domain-data.js';
 
@@ -80,12 +93,20 @@ export class HistoryStore {
     this.maxFileBytes = Math.min(Math.max(Math.trunc(maxFileBytes), 64), MAX_HISTORY_FILE_BYTES);
   }
 
+  private tempWrites = 0;
+
   append(vin: string, kind: string, name: string, record: HistoryRecord): void {
     const file = this.fileFor(vin, kind, name);
     const dir = path.dirname(file);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.tighten(dir, 0o700);
-    const lastId = this.lastEventId.get(file) ?? this.tailEventId(file);
+    let lastId: string | undefined;
+    if (this.lastEventId.has(file)) {
+      lastId = this.lastEventId.get(file) ?? undefined;
+    } else {
+      lastId = this.tailEventId(file);
+      this.lastEventId.set(file, lastId ?? null);
+    }
     if (record.metaEventId !== undefined && record.metaEventId === lastId) return;
     const line = JSON.stringify(record) + '\n';
     this.pruneIfNeeded(file, Buffer.byteLength(line));
@@ -118,6 +139,7 @@ export class HistoryStore {
   private pruneIfNeeded(file: string, incomingBytes: number): void {
     const size = statSyncSize(file);
     if (size === undefined || size + incomingBytes <= this.maxFileBytes) return;
+    if (size > MAX_HISTORY_FILE_BYTES) return;
     let lines: string[];
     try {
       lines = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim().length > 0);
@@ -127,9 +149,26 @@ export class HistoryStore {
     if (lines.length === 0) return;
     const keep = Math.max(1, Math.ceil(lines.length / 2));
     const kept = lines.slice(lines.length - keep);
-    const tmp = `${file}.tmp`;
-    writeFileSync(tmp, kept.join('\n') + '\n', { mode: 0o600 });
-    renameSync(tmp, file);
+    this.tempWrites += 1;
+    const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${this.tempWrites}.tmp`);
+    try {
+      writeFileSync(tmp, kept.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, file);
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Temp file may not exist if writeFileSync failed before creation.
+      }
+      throw err;
+    }
+  }
+
+  /** Fast O(1) check for whether any history file exists with non-zero bytes. */
+  hasAnyRecords(vin: string, kind: string, name: string): boolean {
+    const file = this.fileFor(vin, kind, name);
+    const size = statSyncSize(file);
+    return size !== undefined && size > 0;
   }
 
   query(vin: string, kind: string, name: string, q: HistoryQuery = {}): HistoryRecord[] {
@@ -163,31 +202,56 @@ export class HistoryStore {
   }
 
   private fileFor(vin: string, kind: string, name: string): string {
-    // VIN and domain names are constrained character sets; belt and braces.
-    const safeVin = vin.replace(/[^A-Za-z0-9]/g, '');
+    // VINs are case-insensitive; normalize to uppercase so case-sensitive
+    // filesystems never split one vehicle across two directories.
+    const safeVin = vin.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     const safeDomain = `${kind}-${name}`.replace(/[^a-z0-9-]/gi, '');
     return path.resolve(this.rootDir, safeVin, `${safeDomain}.jsonl`);
   }
 
   /**
-   * Last cloud change id per file. Held in memory for speed, but seeded from the
-   * tail of the file on first write: measured against the live API, a restarted
-   * server re-served the same metaEventId and appended it a second time, because
-   * the map started empty while the file did not.
+   * Last cloud change id per file. Held in memory for speed, seeded from a
+   * bounded tail read on first write. `null` caches "checked and found none" so
+   * files without metaEventId do not re-read disk on every append.
    */
-  private readonly lastEventId = new Map<string, string>();
+  private readonly lastEventId = new Map<string, string | null>();
 
   private tailEventId(file: string): string | undefined {
-    if (!existsSync(file)) return undefined;
+    const size = statSyncSize(file);
+    if (size === undefined || size === 0) return undefined;
+    const TAIL_BYTES = 64 * 1024;
+    const readLen = Math.min(size, TAIL_BYTES);
+    const startPos = size - readLen;
+    let fd: number | undefined;
+    let chunk: string;
     try {
-      const lines = readFileSync(file, 'utf8').trimEnd().split('\n');
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const parsed = JSON.parse(lines[i] ?? '{}') as { metaEventId?: unknown };
-        if (typeof parsed.metaEventId === 'string') return parsed.metaEventId;
-      }
+      fd = openSync(file, 'r');
+      const buf = Buffer.allocUnsafe(readLen);
+      const bytesRead = readSync(fd, buf, 0, readLen, startPos);
+      chunk = buf.subarray(0, bytesRead).toString('utf8');
     } catch {
-      // A torn or unreadable tail means no known last id; appending once is the
-      // safe reading of that, not a reason to lose the write.
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* ignore close error */
+        }
+      }
+    }
+    const lines = chunk.trimEnd().split('\n');
+    // If we started mid-file, the first line in the buffer may be partial.
+    const startIndex = startPos > 0 ? 1 : 0;
+    for (let i = lines.length - 1; i >= startIndex; i--) {
+      const raw = lines[i]?.trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as { metaEventId?: unknown };
+        if (typeof parsed.metaEventId === 'string') return parsed.metaEventId;
+      } catch {
+        // A torn trailing line must not stop inspection of earlier valid lines.
+      }
     }
     return undefined;
   }
@@ -322,6 +386,7 @@ export function degradationSeries(samples: HistoryRecord[]): DegradationPoint[] 
         : {}),
     });
   }
+  points.sort((a, b) => a.observedAt - b.observedAt);
   return points;
 }
 

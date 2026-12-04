@@ -285,7 +285,11 @@ export function weeklyDigest(input: DigestInputs): DigestResult {
   } else {
     const newestHealthAt = recordTimeMs(healthRecords[healthRecords.length - 1]!);
     const currentText =
-      currentWarnings.length === 0 ? 'none in any recorded health sample' : currentWarnings.join(', ');
+      currentWarnings.length === 0
+        ? clearedWarnings.length === 0 && addedWarnings.length === 0
+          ? 'none in any recorded health sample'
+          : 'none in the latest recorded health sample'
+        : currentWarnings.join(', ');
     const addedText = addedWarnings.length > 0 ? `; appeared: ${addedWarnings.join(', ')}` : '';
     const clearedText = clearedWarnings.length > 0 ? `; cleared: ${clearedWarnings.join(', ')}` : '';
     const blindSpot =

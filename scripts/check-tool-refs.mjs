@@ -18,9 +18,14 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const listed = JSON.parse(
-  spawnSync('node', ['--import', 'tsx', 'scripts/list-tools.ts'], { cwd: ROOT, encoding: 'utf8' }).stdout,
-);
+const run = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/list-tools.ts'], { cwd: ROOT, encoding: 'utf8' });
+if (run.error || run.status !== 0) {
+  console.error('TOOL_REFS_FAILED: failed to list tools from scripts/list-tools.ts');
+  if (run.error) console.error(run.error.message);
+  if (run.stderr) console.error(run.stderr.trim());
+  process.exit(1);
+}
+const listed = JSON.parse(run.stdout);
 const registered = new Set(listed);
 if (registered.size === 0) {
   console.error('TOOL_REFS_FAILED: the registry answered with no names');

@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { odometerMeters } from './domain-data.js';
 import { recordTimeMs, type HistoryRecord } from './history.js';
 import type { HistoryDeps } from './history-tools.js';
-import { delegatedAccountArg, errorResult, vinArg, withData, type VinArgs } from './tool-output.js';
+import { maskVin } from './format.js';
+import { delegatedAccountArg, errorResult, text, vinArg, type VinArgs } from './tool-output.js';
 import { vehicleFor } from './vehicle-read.js';
 import type { ToolSpec } from './tools.js';
 import { renderTrips, reconstructTrips } from './trips.js';
@@ -74,8 +75,7 @@ function readTimelineSources(
   for (const source of TIMELINE_SOURCES) {
     if (!deps.allowLocation && source.label === TIMELINE_LOCATION_LABEL) continue;
     const records = deps.store.query(vin, source.kind, source.name, { sinceMs, untilMs, newestFirst: false });
-    const anyRecords =
-      records.length > 0 ? true : deps.store.query(vin, source.kind, source.name, { limit: 1 }).length > 0;
+    const anyRecords = records.length > 0 ? true : deps.store.hasAnyRecords(vin, source.kind, source.name);
     out.push({ source, records, anyRecords });
   }
   return out;
@@ -121,7 +121,7 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
       annotations: { readOnlyHint: true, openWorldHint: false },
       run: async (args: TripArgs, ctx) => {
         try {
-          const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-trips');
+          const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-trips', { verifyOwnership: true });
           if (!found.ok) return found.result;
           const now = nowMs(deps);
           const days = args?.days ?? 7;
@@ -130,15 +130,18 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
           const trips = reconstructTrips(odometerSamples(records));
           const lines = renderTrips(trips, deps.units);
           if (!trips.sufficient) lines.push(emptyHistorySentence);
-          return withData(lines.join('\n'), {
-            windowDays: days,
-            sampleCount: trips.sampleCount,
-            distanceMeters: trips.distanceMeters,
-            ...(trips.firstAt !== undefined ? { firstAtMs: trips.firstAt } : {}),
-            ...(trips.lastAt !== undefined ? { lastAtMs: trips.lastAt } : {}),
-            trips: trips.trips,
-            gaps: trips.gaps,
-            resets: trips.resets,
+          return text(lines.join('\n'), {
+            vin: maskVin(found.vehicle.vin, deps.redactVin),
+            data: {
+              windowDays: days,
+              sampleCount: trips.sampleCount,
+              distanceMeters: trips.distanceMeters,
+              ...(trips.firstAt !== undefined ? { firstAtMs: trips.firstAt } : {}),
+              ...(trips.lastAt !== undefined ? { lastAtMs: trips.lastAt } : {}),
+              trips: trips.trips,
+              gaps: trips.gaps,
+              resets: trips.resets,
+            },
           });
         } catch (err) {
           return errorResult(err);
@@ -155,7 +158,7 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
       annotations: { readOnlyHint: true, openWorldHint: false },
       run: async (args: TimelineArgs, ctx) => {
         try {
-          const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-timeline');
+          const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-timeline', { verifyOwnership: true });
           if (!found.ok) return found.result;
           const now = nowMs(deps);
           const hours = args?.hours ?? 24;
@@ -178,16 +181,19 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
               `Showing the newest ${shown.length} of ${totalEvents} event(s); narrow the window with hours= or pass a larger limit=.`,
             );
           }
-          return withData(lines.join('\n'), {
-            windowHours: hours,
-            events: shown,
-            eventCount: totalEvents,
-            truncated,
-            recordCount: timeline.recordCount,
-            readClockRecords: timeline.readClockRecords,
-            absent: timeline.absent,
-            excluded: timeline.excluded,
-            notes: timeline.notes,
+          return text(lines.join('\n'), {
+            vin: maskVin(found.vehicle.vin, deps.redactVin),
+            data: {
+              windowHours: hours,
+              events: shown,
+              eventCount: totalEvents,
+              truncated,
+              recordCount: timeline.recordCount,
+              readClockRecords: timeline.readClockRecords,
+              absent: timeline.absent,
+              excluded: timeline.excluded,
+              notes: timeline.notes,
+            },
           });
         } catch (err) {
           return errorResult(err);
@@ -204,7 +210,7 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
       annotations: { readOnlyHint: true, openWorldHint: false },
       run: async (args: DigestArgs, ctx) => {
         try {
-          const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-digest');
+          const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-digest', { verifyOwnership: true });
           if (!found.ok) return found.result;
           const now = nowMs(deps);
           const sinceMs = now - DIGEST_WINDOW_DAYS * 86_400_000;
@@ -216,7 +222,10 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
             sources,
             ...(deps.backgroundSampling !== undefined ? { backgroundSampling: deps.backgroundSampling } : {}),
           });
-          return withData(digest.lines.join('\n'), { ...digest.data });
+          return text(digest.lines.join('\n'), {
+            vin: maskVin(found.vehicle.vin, deps.redactVin),
+            data: { ...digest.data },
+          });
         } catch (err) {
           return errorResult(err);
         }

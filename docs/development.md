@@ -7,49 +7,67 @@ Who this is for: developers working on the server itself. Setup for users is in 
 ```
 polestar-mcp/
   src/
-    server.ts            wiring: config, engine, MCP surface, modes
+    server.ts            composition root: config, engine, stdio, CLI entrypoint
+    resources.ts         vehicle resources, completions, and stdio subscription wiring
+    prompts.ts           MCP initialize instructions and prompt specs
+    http.ts              Streamable HTTP request gate, body cap, and listener
     tools.ts             the one registrar; ToolSpec values, no side effects
     domains.ts           the Domain registry: routes, scopes, ttlMs, sampled, pinnedKeys
     domain-data.ts       reading a Domain payload: SoC, target, amps, window, timestamps
+    domain-view.ts       compact typed views for structuredContent.data
     charge-model.ts      power, capacity and energy maths shared by estimate and planner
+    cost-ledger.ts       charging cost ledger from history sessions and hourly prices
+    digest.ts            seven-day weekly digest builder
+    timeline.ts          cross-domain change timeline builder
+    trips.ts             trip reconstruction from odometer samples
     failure.ts           one declared shape for failures crossing to the tools
     subscriptions.ts     metaEventId polling, budget stand-down, injected clock
+    stdio-filter.ts      pre-transport JSON-RPC parse, batch, and line-size guard
     bind.ts              the loopback, token and Origin decision for HTTP mode
     config.ts            configuration registry, validation, dotenv loader
     client.ts            PolestarClient: VINs, envelope, identity, errors
     auth.ts              TokenProvider: client-credentials lifecycle
-    domain-tools.ts      the Domain tools as specs: list_vehicles, list_domains, 15 get_*
-    aggregate-tools.ts   car status, security, attention, charge estimate
-    advisor-tools.ts     plan_cheapest_charge (prices in, schedule out)
+    domain-tools.ts      the Domain tools as specs: list_vehicles, list_domains, list_vehicle_domains, 15 get_*
+    aggregate-tools.ts   car status, security, attention, charge estimate, charging setup
+    advisor-tools.ts     plan_cheapest_charge and get_departure_readiness
     system-tools.ts      polestar_status (budget, cache, token)
-    history-tools.ts     history/degradation/sessions (opt-in)
+    history-tools.ts     wave 1 history tools (opt-in)
+    extra-history-tools.ts  wave 2 history tools: trips, timeline, weekly digest
     tool-output.ts       the result envelope: vin/raw args, text, structured data, errors
     vehicle-read.ts      which Vehicle, which Domains: resolve, reads, DATA_NOT_AVAILABLE
     format.ts            humanizer: enum labels, units, ages, summaries
     planner.ts           cheapest-hours arithmetic for the advisor
     history.ts           JSONL store, sessions, degradation series
     sampler.ts           optional background sampler, budget guard
-    budget.ts            fail-closed daily-call meter
+    budget.ts            fail-closed daily-call meter, shared ledger, rolling minute meter
     caching-transport.ts TTLs, stale-while-revalidate, stats
-    retrying-transport.ts 429/502/503, Retry-After, backoff
+    retrying-transport.ts 429/500/502/503/504, Retry-After, backoff
     transport.ts         the seam: HttpTransport, FixtureTransport
   test/
     aggregates.test.ts   the aggregate answers and their shared rules
+    audit-remediation.test.ts  regression tests for security, reliability, data and UX fixes
     auth.test.ts         token lifecycle
+    budget-ledger.test.ts  shared daily budget ledger persistence and fail-closed checks
     client.test.ts       envelope, headers, VINs, identity, errors
     contract.test.ts     the fixture dump against every Domain's pinned keys
+    could-analytics.test.ts  cost ledger, warning changes, service forecast, settings history
+    could-answers.test.ts  charging setup and departure readiness
+    could-cleanups.test.ts  status, envelope and delegation refinements
+    could-history.test.ts  trips, timeline and weekly digest
+    could-surface.test.ts  list_vehicle_domains and typed domainView payloads
     docs-gates.test.ts   positive controls for the documentation and version gates
     engine-chain.test.ts metering and retry composition through buildEngine
     envelope.test.ts     the structured result envelope
     envelope-slice-b.test.ts  structured data and failure presentation
     history.test.ts      history store, degradation span, session span
-    planner.test.ts      charge-window math including wrap-around
+    modern-protocol.test.ts  dual 2025 and 2026-07-28 Streamable HTTP protocol tests
+    planner.test.ts      charge-window math including wrap-around and energy weighting
     charge-model.test.ts power, capacity and charge-time arithmetic
     config-registry.test.ts  variables, validation, unknown detection
     posture.test.ts      what the server refuses to do: writes, the consumer app API
     runtime.test.ts      cache, retry, budget, history store, sampler, fixtures seam
     server-seams.test.ts the surface, its poller's lifetime, the status tool's arithmetic
-    transport-hardening.test.ts  HTTP Origin/Host guards and retry edges
+    transport-hardening.test.ts  HTTP Origin/Host guards, SWR backoff and retry edges
     stdio-filter.test.ts malformed lines and batch refusal before the SDK transport
     protocol-stdio.test.ts  wire-level parse, batch and resource errors
     security-regressions.test.ts  location history, error and prompt redaction
@@ -130,7 +148,7 @@ Run the checks rather than trusting any summary in these pages.
 Credentials live outside the project tree by design (the search order is in [getting-started.md](getting-started.md)). The scanner in `scripts/check-secrets.mjs` enforces the other half of the discipline:
 
 - A credential file inside the tree is itself a finding, whatever it holds. The rule is a pattern, not a list of names: `.env.production` holds a live token just as well as `.env.secrets` does, so anything matching the `.env` family (or an env/secrets/credentials suffix) is flagged. `.gitignore` ignores the whole `.env` family, and the scanner catches files git would track.
-- Three structural detectors run over every text file (skipping `node_modules`, `build`, `.git`, images, and source maps): three-segment JWT shapes, opaque lowercase credential blobs of 25 to 40 characters (the shape Apigee consumer keys take), and any 17-character VIN-shaped identifier.
+- Six structural detectors run over every text file (skipping `node_modules`, `build`, `.git`, images, and source maps): three-segment JWT shapes, opaque lowercase credential blobs of 25 to 40 characters (the shape Apigee consumer keys take), 17-character VIN-shaped identifiers (standalone or embedded), personal email addresses, phone numbers, and precise geographic coordinates.
 - Detectors match shapes, never values. A scanner that embedded the owner's real VIN or client ID would become the leak it exists to catch, and its output reports only file and line, never matched text.
 - Every detector must first fire on a synthetic positive control, or the scan exits with `CONTROL_FAIL` and a clean result means nothing.
 - The one allow-listed VIN shape is the synthetic test marker `YSMTEST...` (regex `^YSMTEST\d{2}PL\d+$`), which cannot be a real Polestar identifier. Every other VIN-shaped match is treated as genuine.

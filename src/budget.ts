@@ -123,17 +123,22 @@ class BudgetLedger {
     return this.opts.path;
   }
 
-  /** This identity's count, or undefined when the ledger has no entry for it yet. */
-  read(): LedgerState | undefined {
+  /** Read raw ledger file once so consume() can sync and write without a second disk read. */
+  readWithFile(): { state: LedgerState | undefined; file: LedgerFile | undefined } {
     const file = this.readFile();
     const entry = file?.identities[this.identity];
-    if (entry === undefined) return undefined;
-    return { windowStart: parseWindowStart(entry.windowStartUtc, this.opts.path), used: entry.used };
+    if (entry === undefined) return { state: undefined, file };
+    return { state: { windowStart: parseWindowStart(entry.windowStartUtc, this.opts.path), used: entry.used }, file };
+  }
+
+  /** This identity's count, or undefined when the ledger has no entry for it yet. */
+  read(): LedgerState | undefined {
+    return this.readWithFile().state;
   }
 
   /** Merge this identity's count into the file and replace the file atomically. */
-  write(windowStart: number, used: number): void {
-    const file = this.readFile();
+  write(windowStart: number, used: number, existingFile?: LedgerFile | undefined): void {
+    const file = existingFile !== undefined ? existingFile : this.readFile();
     const identities: Record<string, LedgerFileEntry> = { ...(file?.identities ?? {}) };
     const existing = identities[this.identity];
     let nextUsed = used;
@@ -276,7 +281,12 @@ export class BudgetMeter {
 
   consume(): void {
     this.rollWindowIfNeeded();
-    this.syncFromLedger();
+    let ledgerFile: LedgerFile | undefined;
+    if (this.ledger !== undefined) {
+      const loaded = this.ledger.readWithFile();
+      ledgerFile = loaded.file;
+      if (loaded.state !== undefined) this.adopt(loaded.state);
+    }
     if (this.used >= this.limit) {
       throw new BudgetExceededError(this.used, this.limit, this.resetsAtUtc());
     }
@@ -284,7 +294,7 @@ export class BudgetMeter {
     this.used += 1;
     if (this.ledger !== undefined) {
       try {
-        this.ledger.write(this.windowStart, this.used);
+        this.ledger.write(this.windowStart, this.used, ledgerFile ?? { version: LEDGER_VERSION, identities: {} });
       } catch (err) {
         // The attempt was refused before it went out, so it must not be counted.
         this.used = previous;
@@ -370,39 +380,46 @@ export class RateLimitMinuteError extends Error {
 
 /**
  * Rolling one-minute ceiling, separate from the daily budget because the API
- * publishes both (100/minute, 10,000/day) and only the day was modelled: a
- * status fan-out, an eager agent, or the sampler can exhaust a minute long
- * before the day is meaningfully spent. Fixed windows per started minute, so
- * the count is cheap and the reset moment is exact rather than estimated.
+ * publishes both (100/minute, 10,000/day). Keeps the timestamps of calls made
+ * in the last 60 seconds so a burst spanning a calendar-minute boundary cannot
+ * double-spend the limit.
  */
 export class MinuteWindowMeter {
-  private used = 0;
-  private windowStart: number;
+  private readonly timestamps: number[] = [];
 
   constructor(
     private readonly limit: number = 100,
     private readonly now: () => number = Date.now,
   ) {
     if (!Number.isFinite(limit) || limit <= 0) throw new Error(`Per-minute limit must be positive, got ${limit}`);
-    this.windowStart = Math.floor(this.now() / MINUTE_MS) * MINUTE_MS;
+  }
+
+  private prune(t: number): void {
+    const cutoff = t - MINUTE_MS;
+    while (this.timestamps.length > 0 && this.timestamps[0]! <= cutoff) {
+      this.timestamps.shift();
+    }
   }
 
   /** Register one outbound request, or throw with the remaining wait. */
   consume(): void {
     const t = this.now();
-    if (t >= this.windowStart + MINUTE_MS) {
-      this.windowStart = Math.floor(t / MINUTE_MS) * MINUTE_MS;
-      this.used = 0;
+    this.prune(t);
+    if (this.timestamps.length >= this.limit) {
+      const retryInMs = Math.max(1, this.timestamps[0]! + MINUTE_MS - t);
+      throw new RateLimitMinuteError(this.timestamps.length, this.limit, retryInMs);
     }
-    if (this.used >= this.limit) {
-      throw new RateLimitMinuteError(this.used, this.limit, this.windowStart + MINUTE_MS - t);
-    }
-    this.used += 1;
+    this.timestamps.push(t);
   }
 
   snapshot(): { used: number; limit: number; resetsInMs: number } {
     const t = this.now();
-    if (t >= this.windowStart + MINUTE_MS) return { used: 0, limit: this.limit, resetsInMs: MINUTE_MS };
-    return { used: this.used, limit: this.limit, resetsInMs: this.windowStart + MINUTE_MS - t };
+    this.prune(t);
+    if (this.timestamps.length === 0) return { used: 0, limit: this.limit, resetsInMs: MINUTE_MS };
+    return {
+      used: this.timestamps.length,
+      limit: this.limit,
+      resetsInMs: Math.max(0, this.timestamps[0]! + MINUTE_MS - t),
+    };
   }
 }

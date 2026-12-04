@@ -40,6 +40,15 @@ class DemoClient {
     this.pending = new Map();
     this.nextId = 1;
     this.stderrText = '';
+    this.closedReason = undefined;
+    const failAll = (reason) => {
+      if (this.closedReason !== undefined) return;
+      this.closedReason = reason;
+      for (const [, entry] of this.pending) entry.reject(new Error(reason));
+      this.pending.clear();
+    };
+    child.on('error', (err) => failAll(`server spawn failed: ${err.message}`));
+    child.on('exit', (code, signal) => failAll(`server exited unexpectedly (code=${code}, signal=${signal})`));
     readline.createInterface({ input: child.stdout }).on('line', (line) => {
       const trimmed = line.trim();
       if (trimmed === '') return;
@@ -56,10 +65,10 @@ class DemoClient {
         return;
       }
       if (typeof message.id === 'number') {
-        const resolve = this.pending.get(message.id);
-        if (resolve !== undefined) {
+        const entry = this.pending.get(message.id);
+        if (entry !== undefined) {
           this.pending.delete(message.id);
-          resolve(message);
+          entry.resolve(message);
         }
       }
     });
@@ -69,12 +78,22 @@ class DemoClient {
   }
 
   request(method, params) {
+    if (this.closedReason !== undefined) return Promise.reject(new Error(this.closedReason));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 30_000);
-      this.pending.set(id, (message) => {
-        clearTimeout(timer);
-        resolve(message);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`timeout waiting for ${method}`));
+      }, 30_000);
+      this.pending.set(id, {
+        resolve: (message) => {
+          clearTimeout(timer);
+          resolve(message);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.child.stdin.write(
         JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }) + '\n',
@@ -133,7 +152,9 @@ try {
   if (!battery.text.includes('Charge:') || !/\d+/.test(battery.text)) {
     throw new Error('dump battery response did not humanize');
   }
-  const rawJson = battery.text.slice(battery.text.indexOf('{'));
+  const brace = battery.text.indexOf('{');
+  if (brace < 0) throw new Error('dump battery response did not include raw JSON payload');
+  const rawJson = battery.text.slice(brace);
   const batteryData = JSON.parse(rawJson);
   if (typeof batteryData.batteryChargeLevelPercentage !== 'number') {
     throw new Error('dump battery raw payload did not include batteryChargeLevelPercentage');
