@@ -2,7 +2,7 @@
 
 Who this is for: everyone. Users can skim the tables to see what questions their assistant can answer. Developers will find the exact endpoint, OAuth scope, and output shape behind each tool.
 
-There are 28 tools registered on every start, and 38 with history enabled (ten history tools join when the server runs with a history directory). All of them are reads: every tool carries the MCP `readOnlyHint` annotation, so clients can auto-approve calls without prompting you. There is no tool that changes anything on the car, because the documented v1 API publishes no write endpoints (see [upstream-api.md](upstream-api.md)).
+There are 29 tools registered on every start, and 42 with history enabled (thirteen history tools join when the server runs with a history directory). All of them are reads: every tool carries the MCP `readOnlyHint` annotation, so clients can auto-approve calls without prompting you. There is no tool that changes anything on the car, because the documented v1 API publishes no write endpoints (see [upstream-api.md](upstream-api.md)).
 
 ## How tools map to the API
 
@@ -103,11 +103,12 @@ The aggregates exist because the questions people actually ask span several doma
 - `get_departure_readiness`: given a departure time (`departureAt`, ISO 8601 with a UTC offset), or the next repeating parking climate timer when it is omitted, answers whether the car can be charged to its target and preconditioned by then. It names the latest charge deadline, the energy and window time needed, refuses to guess when only a one-shot timer without a date is configured, and ends with a read-only advice sentence: this server cannot start charging or climate.
 - `plan_trip_range`: checks whether the car's current battery range covers a planned trip distance (one-way or round-trip) with an optional arrival reserve (default 10%) and weather/speed derate, states every assumption, and flags whether a charging stop is needed. Read-only; no route or charger lookup.
 
-## System tool (1)
+## System tools (2)
 
-- `polestar_status`: the server's self-report: daily API budget (used, limit, and when it resets), cache hit rate, token expiry, and mode. Call it when you suspect the daily API budget is running low. See [getting-started.md](getting-started.md) for why the budget exists.
+- `polestar_status`: the server's self-report: daily API budget (used, limit, and when it resets), cache hit rate, token expiry, and mode. With history enabled it also names an `attention` line when the local store holds health warnings from the last day, so an unattended operator sees new warnings without spending a live call. Call it when you suspect the daily API budget is running low. See [getting-started.md](getting-started.md) for why the budget exists.
+- `get_scope_advice`: least-privilege OAuth scopes for a toolset selection (`toolsets`, a subset of core, domains, history). Maps the groups to the Domain scopes those tools read so `POLESTAR_SCOPES` can stop minting the full 15-scope token. Reads no vehicle data.
 
-## History tools (10, opt-in)
+## History tools (13, opt-in)
 
 Registered only when the server runs with a history directory (`POLESTAR_HISTORY_DIR`). They answer the longitudinal questions the stateless API cannot:
 
@@ -121,6 +122,10 @@ Registered only when the server runs with a history directory (`POLESTAR_HISTORY
 - `get_trips`: trips reconstructed from odometer history: distance, start and end, and gaps longer than a day named rather than silently bridged. A reset (the odometer going backwards) is reported, never turned into negative distance, and fewer than three readings in the window is refused with the count.
 - `get_timeline`: a cross-domain timeline over a window of hours. Battery, odometer, health warnings and charging settings interleave newest first, each row with a relative age; location joins only when `POLESTAR_ALLOW_LOCATION` is on, and the answer says when it was excluded. Only changed values become rows, so a long quiet period does not flood the list.
 - `get_weekly_digest`: a fixed seven-day digest: distance driven, battery start and end, charging sessions, warnings observed (unobserved is not the same as none), and settings changes. Each item carries its own window and sample count, an empty store says the week was not observed rather than quiet, and a sparse store is named as sparse.
+- `get_efficiency_trend`: trend of reported average consumption (kWh/100km) over recorded battery history, with a 95 percent interval when the span covers 90 days. Needs 8 consumption samples; below that, or below the span, it reports the series without a slope. Consumption depends on temperature, speed and trip mix, so the confounders are stated.
+- `get_vampire_drain`: parked loss from odometer and battery history: episodes where the odometer did not move for 6 hours to 14 days, with the SoC drop across each episode and the median loss per day. Episodes with charging or driving inside are excluded, and thin evidence says so instead of reporting zero.
+- `get_charge_curve`: mean reported charging power per 10 percent SoC band from recorded charging samples. Bands with fewer than 3 samples are marked thin; an empty charging record says the curve needs battery samples taken while charging.
+Pass `format: "csv"` to `get_history`, `get_charging_sessions`, or `get_trips` for the same rows as comma-separated values instead of prose.
 
 ## Resources, prompts, and annotations
 
@@ -128,8 +133,8 @@ Beyond tools, the server exposes:
 
 - **Resources**: `polestar://vehicle/{vin}/{telemetry|charging}/{domain}`. The list is derived from the credential's vehicles and the domain registry, VIN and domain arguments support completions, and a resource read returns the same humanized view as the matching tool.
 - **Subscriptions**: a client can subscribe to a resource URI. The server re-reads it once a minute through the cache and notifies the client only when the cloud's `metaEventId` changed, which happens only when the car actually reported something new. Subscriptions pause rather than spend the last 10% of the daily budget.
-- **MCP Apps UI resources**: `ui://polestar/car-status` (bound to `get_car_status`) and `ui://polestar/charge-plan` (bound to `plan_cheapest_charge`) serve self-contained, zero-CDN HTML widgets (`text/html;profile=mcp-app`) for clients that support inline MCP Apps.
-- **Prompts**: three starter prompts (`car-status`, `charge-plan`, `departure-check`) that wire common questions to the right tool sequence, plus `battery-health-report`, `weekly-digest`, and `charging-cost` when the history store is enabled.
+- **MCP Apps UI resources**: `ui://polestar/car-status` (bound to `get_car_status`), `ui://polestar/charge-plan` (bound to `plan_cheapest_charge`), and `ui://polestar/battery-health` (bound to `get_degradation_report`) serve self-contained, zero-CDN HTML widgets (`text/html;profile=mcp-app`) for clients that support inline MCP Apps.
+- **Prompts**: four starter prompts (`car-status`, `charge-plan`, `departure-check`, `road-trip`) that wire common questions to the right tool sequence, plus `battery-health-report`, `weekly-digest`, and `charging-cost` when the history store is enabled. Every prompt argument carries a description, and `vin` arguments complete from the credential's vehicles.
 
 ## When data is missing: DATA_NOT_AVAILABLE
 

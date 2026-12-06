@@ -21,6 +21,13 @@ export interface Config {
   tokenUrl: string;
   /** When set, all reads are served from captured JSON responses in this directory (offline fixture mode). No real credential is needed; the dump supplies a token response. */
   fixturesDir?: string;
+  /**
+   * Local JSON tariff file used as the default price curve by plan_cheapest_charge
+   * when the caller passes no prices. Either an array of {startsAt, price} or an
+   * object whose "default" key (else first array-valued key) holds one. Local
+   * file only: the planner never fetches prices over the network.
+   */
+  tariffFile?: string;
   /** Hard deadline per HTTP request, ms. */
   timeoutMs: number;
   /** Disable the response cache. */
@@ -103,7 +110,7 @@ export class InvalidConfigError extends Error {
 /** Every variable the server reads, so an unrecognized one can be flagged instead of ignored. */
 export const KNOWN_ENV_VARIABLES: readonly string[] = [
   'POLESTAR_CLIENT_ID', 'POLESTAR_CLIENT_SECRET', 'POLESTAR_ACCOUNT_ID', 'POLESTAR_DELEGATED_ACCOUNT_ID', 'POLESTAR_DELEGATED_ACCOUNT_IDS',
-  'POLESTAR_BASE_URL', 'POLESTAR_M2M_TOKEN_ENDPOINT', 'POLESTAR_FIXTURES_DIR', 'POLESTAR_ENV_FILE',
+  'POLESTAR_BASE_URL', 'POLESTAR_M2M_TOKEN_ENDPOINT', 'POLESTAR_FIXTURES_DIR', 'POLESTAR_ENV_FILE', 'POLESTAR_TARIFF_FILE',
   'POLESTAR_TIMEOUT_MS', 'POLESTAR_BUDGET', 'POLESTAR_BUDGET_PER_MINUTE', 'POLESTAR_BUDGET_LEDGER', 'POLESTAR_CACHE', 'POLESTAR_SCOPES', 'POLESTAR_HISTORY_DIR',
   'POLESTAR_HISTORY_SAMPLE_SECONDS', 'POLESTAR_SAMPLE', 'POLESTAR_SAMPLE_DOMAINS', 'POLESTAR_TOOLSETS', 'POLESTAR_VEHICLE_LABELS', 'POLESTAR_REDACT_VIN', 'POLESTAR_ALLOW_LOCATION', 'POLESTAR_UNITS',
   'POLESTAR_LOG', 'POLESTAR_ENABLE_WRITES', 'POLESTAR_HTTP_PORT', 'POLESTAR_HTTP_HOST', 'POLESTAR_HTTP_TOKEN', 'POLESTAR_HTTP_ALLOWED_ORIGINS', 'POLESTAR_STRICT_ENV',
@@ -217,6 +224,28 @@ export function normalizeBaseUrl(raw: string, variable = 'POLESTAR_BASE_URL'): s
     );
   }
   return trimmed;
+}
+
+/**
+ * `POLESTAR_TARIFF_FILE`: a local JSON price curve. Must be absolute and its
+ * parent must exist, for the same reason as the ledger path: a relative path
+ * resolves differently per working directory. The file itself is read per plan
+ * call rather than at startup, so editing the tariff needs no restart; a
+ * missing or unparseable file is a plan-time guidance message, not a startup
+ * failure.
+ */
+function tariffPathOrThrow(env: NodeJS.ProcessEnv): string {
+  const raw = env.POLESTAR_TARIFF_FILE?.trim() ?? '';
+  if (raw.includes('\u0000')) {
+    throw new InvalidConfigError('POLESTAR_TARIFF_FILE', 'contains a NUL byte.', 'Use a normal filesystem path ending in .json.');
+  }
+  if (raw.startsWith('~')) {
+    throw new InvalidConfigError('POLESTAR_TARIFF_FILE', 'starts with ~, which is used literally here.', 'Use an absolute path to the JSON tariff file.');
+  }
+  if (!path.isAbsolute(raw)) {
+    throw new InvalidConfigError('POLESTAR_TARIFF_FILE', 'is not an absolute path.', 'Use an absolute path so the file resolves the same from any working directory.');
+  }
+  return path.resolve(raw);
 }
 
 /**
@@ -485,6 +514,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       ? { scopes: env.POLESTAR_SCOPES.trim().split(/[\s,]+/).filter((s) => s.length > 0) }
       : {}),
     ...(env.POLESTAR_HISTORY_DIR?.trim() ? { historyDir: env.POLESTAR_HISTORY_DIR.trim() } : {}),
+    ...(env.POLESTAR_TARIFF_FILE?.trim() ? { tariffFile: tariffPathOrThrow(env) } : {}),
     ...(fixturesDir ? { fixturesDir } : {}),
   };
 }

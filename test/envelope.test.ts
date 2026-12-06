@@ -158,11 +158,11 @@ test('tools/list fits its budget and keeps one compact output schema on every to
     const listed = await standard.client.listTools();
     const extended = await withHistory.client.listTools();
 
-    // Default surface is 28 tools (including get_fleet_status and plan_trip_range)
-    // and 38 with the ten opt-in history tools.
-    assert.equal(listed.tools.length, 28, 'the default surface is 28 tools');
+    // Default surface is 29 tools (including get_scope_advice) and 42 with
+    // the thirteen opt-in history tools.
+    assert.equal(listed.tools.length, 29, 'the default surface is 29 tools');
     assert.ok(
-      extended.tools.length >= 38,
+      extended.tools.length >= 42,
       `history adds tools on top of the default surface, saw ${extended.tools.length}`,
     );
 
@@ -170,9 +170,10 @@ test('tools/list fits its budget and keeps one compact output schema on every to
       listed.bytes < 40_000,
       `default tools/list result is ${listed.tools.length} tools at ${listed.bytes} bytes, budget is 40,000`,
     );
+    // 42 tools after the scope-advice, efficiency, drain, and curve additions.
     assert.ok(
-      extended.bytes < 59_000,
-      `history tools/list result is ${extended.tools.length} tools at ${extended.bytes} bytes, budget is 59,000`,
+      extended.bytes < 61_000,
+      `history tools/list result is ${extended.tools.length} tools at ${extended.bytes} bytes, budget is 61,000`,
     );
 
     for (const tool of [...listed.tools, ...extended.tools]) {

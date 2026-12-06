@@ -181,9 +181,18 @@ export function planCheapestCharge(input: ChargePlanInput): ChargePlan {
   if (unparseablePrices > 0) {
     assumptions.push(`${unparseablePrices} supplied price slot(s) had an unparseable startsAt or a non-finite price and were ignored`);
   }
+  // Latest price whose hour contains the slot start. An hourly curve behaves
+  // exactly as before (one price owns its hour); a sub-hourly curve prices the
+  // slot from its most recent interval instead of whichever interval the file
+  // listed first.
   const priceFor = (startUtcMs: number): number | undefined => {
-    const match = parsedPrices.find((p) => p.startsAtMs <= startUtcMs && startUtcMs < p.startsAtMs + HOUR_MS);
-    return match?.price;
+    let best: { startsAtMs: number; price: number } | undefined;
+    for (const candidate of parsedPrices) {
+      if (candidate.startsAtMs <= startUtcMs && startUtcMs < candidate.startsAtMs + HOUR_MS) {
+        if (best === undefined || candidate.startsAtMs > best.startsAtMs) best = candidate;
+      }
+    }
+    return best?.price;
   };
 
   for (let index = 0; index < 48; index += 1) {

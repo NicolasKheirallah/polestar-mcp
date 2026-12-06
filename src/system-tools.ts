@@ -1,7 +1,12 @@
+import { DOMAINS } from './domains.js';
+import { z } from 'zod';
+import { PolestarApiError } from './client.js';
 import type { CacheStats } from './caching-transport.js';
+import type { HistoryStore } from './history.js';
 import type { BudgetMeter, MinuteWindowMeter } from './budget.js';
 import { EXPIRY_SKEW_MS } from './auth.js';
-import { withData, type ToolDeps } from './tool-output.js';
+import { activeWarnings, maskVin } from './format.js';
+import { errorResult, withData, type ToolDeps } from './tool-output.js';
 import type { ToolSpec } from './tools.js';
 
 export interface SystemDeps extends ToolDeps {
@@ -11,6 +16,8 @@ export interface SystemDeps extends ToolDeps {
   cacheStats: CacheStats;
   /** Epoch ms when the current access token stops being trusted. */
   tokenExpiresAt: () => number | undefined;
+  /** Local history store when history is on; status names fresh warnings without spending a live call. */
+  historyStore?: HistoryStore | undefined;
   fixtureMode: boolean;
   /**
    * The background sampler, when history is on. It describes itself: it holds the
@@ -25,8 +32,52 @@ export interface SystemDeps extends ToolDeps {
  * efficiency and the token clock can pace itself instead of tripping the
  * fail-closed guards.
  */
+/**
+ * Least-privilege scope list for one toolset: every Domain the named tool
+ * groups can read, deduplicated. An operator pastes the answer into
+ * POLESTAR_SCOPES to stop minting the full 15-scope token.
+ */
+export function scopesForToolsets(toolsets: readonly string[]): string[] {
+  const wantHistory = toolsets.includes('history');
+  const wantCore = toolsets.includes('core') || toolsets.includes('domains');
+  if (!wantHistory && !wantCore) return [...new Set(DOMAINS.map((d) => d.scope))];
+  const names = new Set<string>();
+  // Domain reads, aggregates and the advisor only ever read Domains; history
+  // tools read the local store, so "history" alone still needs the sampler's
+  // four fast Domains to record anything new.
+  if (wantCore) for (const d of DOMAINS) names.add(d.scope);
+  if (wantHistory) for (const d of DOMAINS.filter((d) => d.sampled)) names.add(d.scope);
+  return [...names];
+}
+
 export function systemToolSpecs(deps: SystemDeps): ToolSpec[] {
   return [
+    {
+      name: 'get_scope_advice',
+      title: 'Get scope advice',
+      description:
+        'Least-privilege OAuth scopes for a toolset selection: maps POLESTAR_TOOLSETS groups (core, domains, history) to the Domain scopes those tools read, so POLESTAR_SCOPES can stop minting the full 15-scope token. Reads no vehicle data.',
+      annotations: { readOnlyHint: true },
+      args: {
+        toolsets: z.string().optional().describe('Comma-separated subset of core, domains, history; default all three.'),
+      },
+      run: async (args: { toolsets?: string }) => {
+        const raw = String(args.toolsets ?? 'core,domains,history').split(/[;,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+        const known = ['core', 'domains', 'history'];
+        const bad = raw.filter((s) => !known.includes(s));
+        if (bad.length > 0 || raw.length === 0) {
+          return errorResult(new PolestarApiError('INVALID_TOOLSETS', `Unknown toolset(s): ${bad.join(', ') || '(none)'}. Use a comma-separated subset of core, domains, history.`, 400));
+        }
+        const scopes = scopesForToolsets(raw);
+        const line = `Scopes for toolsets [${raw.join(', ')}] (${scopes.length} of ${DOMAINS.length}): ${scopes.join(' ')}`;
+        const eol = String.fromCharCode(10);
+        return withData(`${line}${eol}Set POLESTAR_SCOPES to the space-separated list above to mint a least-privilege token.`, {
+          toolsets: raw,
+          scopes,
+          envLine: `POLESTAR_SCOPES="${scopes.join(' ')}"`,
+        });
+      },
+    },
     {
       name: 'polestar_status',
       title: 'Server status',
@@ -54,6 +105,28 @@ export function systemToolSpecs(deps: SystemDeps): ToolSpec[] {
         } else {
           lines.push('Cache: off (POLESTAR_CACHE=off, or fixture mode without a history store)');
         }
+        // Fresh warnings from the local store, no live call: the sampler already
+        // recorded them, so status is where an unattended operator looks next.
+        // Only the last day counts; older warnings belong to get_warning_changes.
+        const attention: string[] = [];
+        if (deps.historyStore !== undefined) {
+          const nowMs = deps.nowMs?.() ?? Date.now();
+          for (const vin of deps.historyStore.vehicleIds()) {
+            const latest = deps.historyStore.query(vin, 'telemetry', 'health', { limit: 1 });
+            const record = latest[0];
+            if (record === undefined) continue;
+            const at = typeof record.observedAt === 'number' ? record.observedAt : 0;
+            if (nowMs - at > 86_400_000) continue;
+            const stored = record.data;
+            const warnings = stored !== null && typeof stored === 'object' && !Array.isArray(stored)
+              ? activeWarnings(stored as Record<string, unknown>)
+              : [];
+            if (warnings.length === 0) continue;
+            const label = deps.vehicleLabels[vin.toUpperCase()] ?? maskVin(vin, deps.redactVin);
+            attention.push(`${label}: ${warnings.length} active warning(s): ${warnings.join(', ')}`);
+          }
+        }
+        if (attention.length > 0) lines.push(`Attention: ${attention.join(' | ')}`);
         const expiresAt = deps.tokenExpiresAt();
         // The clock is injected like every other one this server reads, so the
         // reported expiry can be asserted instead of drifting with the wall.
@@ -94,6 +167,7 @@ export function systemToolSpecs(deps: SystemDeps): ToolSpec[] {
             trustedUntil === undefined
               ? { issued: false }
               : { expiresAt, trustedUntil, trustedMinutes },
+          ...(attention.length === 0 ? {} : { attention }),
           ...(deps.sampler === undefined ? {} : { sampling: deps.sampler.describe() }),
         });
       },

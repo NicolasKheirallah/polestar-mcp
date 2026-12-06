@@ -6,7 +6,7 @@ Read-only MCP server for the Polestar Data Portal machine-to-machine (M2M) API. 
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server for the [Polestar Data Portal](https://data-portal.polestar.com), for clients such as Claude Desktop or Cursor, or your own.
 
-![version](https://img.shields.io/badge/version-0.4.0-blue)
+![version](https://img.shields.io/badge/version-0.5.0-blue)
 ![node](https://img.shields.io/badge/node-%3E%3D20.11-green)
 ![tools](https://img.shields.io/badge/tools-28_default,_38_with_history-blueviolet)
 ![API](https://img.shields.io/badge/Polestar_API-read_only-orange)
@@ -22,7 +22,7 @@ The server connects an MCP client to the Polestar Data Portal. Ask "how is my ca
 
 The API is read-only, and so is this server. Every network call a tool makes is a GET; the only POST is the OAuth token request. Polestar's documented v1 API publishes no write endpoints, so nothing here can lock the car, start the climate, or change a charge limit. Every tool declares `readOnlyHint` and `idempotentHint`, and tools that reach the API also set `openWorldHint`. Clients that honour those hints may run reads without asking; clients that ignore them still show a confirmation.
 
-A default start exposes 28 tools. Setting `POLESTAR_HISTORY_DIR` adds ten history tools and raises the surface to 38. The extra tools answer questions the API cannot, such as how the battery has aged, what a charging session cost, and what changed this week.
+A default start exposes 29 tools. Setting `POLESTAR_HISTORY_DIR` adds thirteen history tools and raises the surface to 42. The extra tools answer questions the API cannot, such as how the battery has aged, what a charging session cost, and what changed this week.
 
 A question follows one path:
 
@@ -193,11 +193,11 @@ The server writes diagnostics to stderr; stdout carries the MCP protocol. If the
 Run the two checks that do not need a client or a car:
 
 ```sh
-node build/server.js --version   # 0.4.0
+node build/server.js --version   # 0.5.0
 npm run demo                     # DUMP_OK
 ```
 
-Then ask the client for `polestar_status`. In live mode it reports the budget used, the cache state, and the token expiry; `get_car_status` answers with a data age. On startup the server writes a line like `live · v0.4.0 · budget 10000/day · cache on · history off` and `ready: 28 tools over 15 domains` to stderr. If nothing works, start with [Troubleshooting](#troubleshooting).
+Then ask the client for `polestar_status`. In live mode it reports the budget used, the cache state, and the token expiry; `get_car_status` answers with a data age. On startup the server writes a line like `live · v0.5.0 · budget 10000/day · cache on · history off` and `ready: 29 tools over 15 domains` to stderr. If nothing works, start with [Troubleshooting](#troubleshooting).
 
 ## Troubleshooting
 
@@ -306,7 +306,7 @@ One domain is one topic of vehicle data, such as `telemetry/battery`. The 15 `ge
 
 Every tool that reads a car takes an optional `vin`, the vehicle identification number. Omit it when the credential sees one vehicle. With several, the server asks the client which car when the client supports MCP elicitation or the 2026 input flow, validates the answer, and otherwise refuses with `AMBIGUOUS_VIN` and the known VINs so you can pass one explicitly. Argument names are strict; a misspelled `vin` is refused by name instead of quietly reading the default car. Third-party credentials can pass `delegated_account_id`, which is checked against the operator's allowlist because the API accepts unknown delegated IDs without complaint.
 
-A default start exposes 28 tools: 15 domain tools, 9 aggregate and planning tools, `list_vehicles`, `list_domains`, `list_vehicle_domains`, and `polestar_status`. With `POLESTAR_HISTORY_DIR` set, ten history tools join and the surface is 38.
+A default start exposes 29 tools: 15 domain tools, 9 aggregate and planning tools, `list_vehicles`, `list_domains`, `list_vehicle_domains`, and two system tools (`polestar_status`, `get_scope_advice`). With `POLESTAR_HISTORY_DIR` set, thirteen history tools join and the surface is 42.
 
 ```mermaid
 flowchart TB
@@ -424,6 +424,7 @@ All configuration is environment-only. Most installs set only the three credenti
 | `POLESTAR_BUDGET_LEDGER` | unset | Absolute path to a JSON file that keeps the daily call count across restarts and processes |
 | `POLESTAR_CACHE` | on | `off` disables the response cache |
 | `POLESTAR_SCOPES` | all domain scopes | Space- or comma-separated scope override for the token request |
+| `POLESTAR_TARIFF_FILE` | unset | Absolute path to a local JSON tariff file used as the default `plan_cheapest_charge` price curve when the caller passes no prices |
 | `POLESTAR_HISTORY_DIR` | unset | Enable the JSONL history store and the history tools here |
 | `POLESTAR_HISTORY_SAMPLE_SECONDS` | 600 | Seconds between sampler rounds (clamped 60 to 3600) |
 | `POLESTAR_SAMPLE` | off | `1` runs the background sampler (needs `POLESTAR_HISTORY_DIR`); polling spends quota |
@@ -433,7 +434,7 @@ All configuration is environment-only. Most installs set only the three credenti
 | `POLESTAR_REDACT_VIN` | off | `1` masks VINs in answers. Exceptions: `raw:true`, resource URIs, on-disk history paths |
 | `POLESTAR_ALLOW_LOCATION` | on | `0` refuses location reads, strips coordinates, and refuses recorded position history |
 | `POLESTAR_UNITS` | km | `mi` (or `miles`) for humanized distances |
-| `POLESTAR_LOG` | normal | `debug` for verbose stderr diagnostics |
+| `POLESTAR_LOG` | normal | `debug` for verbose stderr diagnostics; `json` for one JSON object per stderr line |
 | `POLESTAR_ENABLE_WRITES` | off | Scaffold for future write endpoints; registers nothing today |
 | `POLESTAR_HTTP_PORT` | 0 (stdio) | 1 to 65535 switches to Streamable HTTP |
 | `POLESTAR_HTTP_HOST` | 127.0.0.1 | HTTP bind address |

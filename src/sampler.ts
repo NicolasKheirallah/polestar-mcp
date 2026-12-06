@@ -116,6 +116,18 @@ export class HistorySampler {
   }
 }
 
+/**
+ * True when a car reports itself unreachable. The sampler asks availability
+ * first and skips the round on a match; an unreadable value fails open, so an
+ * enum spelling this list never saw still samples.
+ */
+export function availabilityStandsDown(data: unknown): boolean {
+  if (data === null || data === undefined) return false;
+  if (typeof data !== 'object' || Array.isArray(data)) return false;
+  const status = (data as Record<string, unknown>).availabilityStatus;
+  return typeof status === 'string' && /unavailable|unreachable|offline/i.test(status);
+}
+
 /** The fraction of the daily budget at which background sampling stands down. */
 export const SAMPLER_BUDGET_GUARD = 0.8;
 

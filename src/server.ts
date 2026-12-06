@@ -23,7 +23,7 @@ import { extraHistoryToolSpecs } from './extra-history-tools.js';
 import { systemToolSpecs } from './system-tools.js';
 import { registerTools, toolNames, type ToolSpec } from './tools.js';
 import { accountIdLooksLikeClientId, InvalidConfigError, KNOWN_ENV_VARIABLES, loadConfig, loadEnvFileInto, unknownEnvFatal, unknownEnvVariables, type Config } from './config.js';
-import { HistorySampler, SAMPLED_DOMAINS } from './sampler.js';
+import { availabilityStandsDown, HistorySampler, SAMPLED_DOMAINS } from './sampler.js';
 import { HistoryStore } from './history.js';
 import { valueObservedAtMs } from './domain-data.js';
 import { FixtureTransport, HttpTransport, type Transport } from './transport.js';
@@ -40,6 +40,7 @@ import {
 import {
   buildInstructions,
   promptSpecs,
+  promptVinCompleter,
   registerPrompts,
   type InstructionsInput,
   type PromptSpec,
@@ -113,9 +114,14 @@ export interface Engine {
 /** Compose the runtime. Exported so the chain itself can be assembled in a test. */
 export function buildEngine(env: NodeJS.ProcessEnv): Engine {
   const config = loadConfig(env);
+  // POLESTAR_LOG=json emits one JSON object per stderr line for operators who
+  // tail the log with jq; every other value keeps the human line. Stdout still
+  // carries only the MCP protocol.
+  const jsonLog = env.POLESTAR_LOG?.trim().toLowerCase() === 'json';
   const log = (message: string): void => {
     // Protocol owns stdout; everything diagnosable goes to stderr.
-    console.error(`[polestar-mcp] ${message}`);
+    if (jsonLog) console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: message }));
+    else console.error(`[polestar-mcp] ${message}`);
   };
   // A fixtures path that does not exist used to start and fail one call at a
   // time with a filesystem error, which reads like a data problem instead of a
@@ -218,11 +224,21 @@ export function buildEngine(env: NodeJS.ProcessEnv): Engine {
           .map((name) => DOMAINS.find((d) => d.name === name))
           .filter((d): d is (typeof DOMAINS)[number] => d !== undefined)
       : SAMPLED_DOMAINS;
+    // The sampler asks availability first and skips a car that reports itself
+    // unreachable: polling an asleep car spends shared quota on answers the
+    // cloud will re-serve unchanged.
     sampler = new HistorySampler(
       client,
       budget,
       async (vin) => {
+        const availability = await client.domain(vin, 'telemetry', 'availability').catch(() => undefined);
+        if (availabilityStandsDown(availability)) {
+          const status = (availability as Record<string, unknown>).availabilityStatus;
+          log(`sampler skipping ${vin}: availability reports ${status}`);
+          return;
+        }
         for (const domain of domainsToSample) {
+          if (domain.name === 'availability') continue;
           if (domain.name === 'location' && !config.allowLocation) continue;
           await client.domain(vin, domain.kind, domain.name).catch(() => undefined);
         }
@@ -292,6 +308,7 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
     delegatedAccounts: engine.config.delegatedAccounts,
     units: engine.config.units,
     allowLocation: engine.config.allowLocation,
+    ...(engine.config.tariffFile === undefined ? {} : { tariffFile: engine.config.tariffFile }),
   };
 
   // The registry is built before the server that advertises it. The instructions
@@ -314,6 +331,7 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
           budget: engine.budget,
           minute: engine.minute,
           cacheStats: engine.cacheStats,
+          ...(store === undefined ? {} : { historyStore: store }),
           tokenExpiresAt: () => engine.tokenProvider.expiresAt(),
           fixtureMode: engine.config.fixturesDir !== undefined,
           ...(engine.sampler === undefined ? {} : { sampler: engine.sampler }),
@@ -393,7 +411,7 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
     : {
         size: 0,
         async subscribe() {
-          throw new ProtocolError(ProtocolErrorCode.MethodNotFound, "Resource subscriptions are disabled in stateless HTTP mode.");
+          throw new ProtocolError(ProtocolErrorCode.MethodNotFound, "Resource subscriptions are disabled in stateless HTTP mode: poll get_timeline or enable POLESTAR_SAMPLE and read the history tools instead.");
         },
         unsubscribe() {},
         async pollOnce() {},
@@ -401,7 +419,7 @@ export function createMcpServer(engine: Engine, options: McpSurfaceOptions = {})
       };
 
   registerResources(server, engine, deps, subscriptions, subscriptionsAllowed);
-  registerPrompts(server, prompts);
+  registerPrompts(server, prompts, promptVinCompleter(engine.client, engine.config.redactVin));
 
   return {
     server,

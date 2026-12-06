@@ -43,8 +43,7 @@ manifest is [mcpb/manifest.json](../mcpb/manifest.json).
 
 - The `mcpb` CLI is not installed here, so no `.mcpb` file is produced or validated by the CLI.
 - No Claude Desktop host on macOS or Windows is available to install and test a bundle.
-- No icon or screenshots exist yet. Both are optional in the spec, but a curated directory may
-  expect an icon, so the owner should add one before submitting.
+- `mcpb/icon.svg` ships a minimal icon referenced by the manifest `icon` field. Screenshots are still absent; both are optional in the spec.
 - The npm package and MCP Registry entry are prepared but unpublished (owner credentials and
   npm name availability); the bundle is a third channel with the same owner gate.
 

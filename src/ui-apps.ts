@@ -13,6 +13,7 @@ export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 export const CAR_STATUS_UI_URI = 'ui://polestar/car-status';
 export const CHARGE_PLAN_UI_URI = 'ui://polestar/charge-plan';
+export const BATTERY_HEALTH_UI_URI = 'ui://polestar/battery-health';
 
 export interface UiAppResource {
   uri: string;
@@ -293,6 +294,63 @@ ${BRIDGE_JS}(function (params) {
 </body>
 </html>`;
 
+const BATTERY_HEALTH_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Polestar Battery Health</title>
+<style>${SHARED_STYLE}</style>
+</head>
+<body>
+<div class="card" id="root">
+  <div class="header">
+    <div class="title" id="heading">Battery Health</div>
+    <div class="muted" id="sub">Waiting for degradation data...</div>
+  </div>
+  <div class="chart" id="chart"></div>
+  <ul class="list" id="notes"></ul>
+</div>
+<script>
+function el(tag, cls, text) {
+  var node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+${BRIDGE_JS}(function (params) {
+  var sc = params.structuredContent || {};
+  var data = sc.data || {};
+  var points = Array.isArray(data.points) ? data.points : [];
+  document.getElementById('heading').textContent = sc.vin ? 'Battery Health · ' + sc.vin : 'Battery Health';
+  document.getElementById('sub').textContent = data.sampleCount != null ? (data.sampleCount + ' samples over ' + (data.spanDays != null ? data.spanDays : '?') + ' days') : 'Estimates, not verdicts';
+  var chart = document.getElementById('chart');
+  chart.textContent = '';
+  var vals = [];
+  for (var i = 0; i < points.length; i++) {
+    if (typeof points[i].impliedFullRangeKm === 'number') vals.push(points[i].impliedFullRangeKm);
+  }
+  var max = vals.length ? Math.max.apply(null, vals) : 1;
+  var min = vals.length ? Math.min.apply(null, vals) : 0;
+  var span = Math.max(1, max - min);
+  for (var j = 0; j < points.length; j++) {
+    var col = el('div', 'col');
+    var h = 12 + Math.round(((Number(points[j].impliedFullRangeKm || 0) - min) / span) * 88);
+    var bar = el('div', 'col-bar');
+    bar.style.height = h + 'px';
+    col.appendChild(bar);
+    var d = typeof points[j].observedAt === 'number' ? new Date(points[j].observedAt) : null;
+    col.appendChild(el('div', 'col-lbl', d ? (d.getUTCMonth() + 1) + '/' + d.getUTCDate() : ''));
+    chart.appendChild(col);
+  }
+  var notes = document.getElementById('notes');
+  notes.textContent = '';
+  notes.appendChild(el('li', '', 'Range is conditions-dependent; a step can be a software range-model change, not degradation.'));
+});
+</script>
+</body>
+</html>`;
+
 export const UI_APP_RESOURCES: readonly UiAppResource[] = [
   {
     uri: CAR_STATUS_UI_URI,
@@ -309,5 +367,13 @@ export const UI_APP_RESOURCES: readonly UiAppResource[] = [
     description: 'Interactive hourly price and schedule chart for plan_cheapest_charge (MCP Apps UI extension).',
     mimeType: MCP_APP_MIME_TYPE,
     html: CHARGE_PLAN_HTML,
+  },
+  {
+    uri: BATTERY_HEALTH_UI_URI,
+    name: 'polestar-battery-health-ui',
+    title: 'Polestar battery health chart',
+    description: 'Implied full-charge range series for get_degradation_report (MCP Apps UI extension).',
+    mimeType: MCP_APP_MIME_TYPE,
+    html: BATTERY_HEALTH_HTML,
   },
 ];

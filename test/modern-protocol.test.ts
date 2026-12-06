@@ -84,7 +84,7 @@ test('the modern 2026-07-28 era is served over HTTP: discovery and tools/list', 
     const listed = await rpc(listener.base, 'tools/list', { ...modernHeaders(), 'Mcp-Method': 'tools/list' });
     assert.equal(listed.status, 200, listed.body);
     const tools = (JSON.parse(listed.body) as { result?: { tools?: { name: string }[] } }).result?.tools ?? [];
-    assert.equal(tools.length, 28, 'the default surface is served to a modern client');
+    assert.equal(tools.length, 29, 'the default surface is served to a modern client');
     assert.ok(tools.some((tool) => tool.name === 'get_car_status'));
   } finally {
     await listener.close();

@@ -1,6 +1,7 @@
-import { McpServer } from '@modelcontextprotocol/server';
+import { McpServer, completable } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { maskVinsInText, type Units } from './format.js';
+import { maskVin, maskVinsInText, type Units } from './format.js';
+import type { PolestarClient } from './client.js';
 import { historyToolNames } from './history-tools.js';
 import { extraHistoryToolNames } from './extra-history-tools.js';
 
@@ -61,7 +62,7 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
       name: 'car-status',
       title: 'Car status briefing',
       description: 'A one-glance briefing: charge, range, security, and anything needing attention.',
-      argsSchema: { vin: z.string().optional() },
+      argsSchema: { vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.') },
       build(args) {
         const vin = shownVin(args?.vin);
         return message(
@@ -73,7 +74,7 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
       name: 'charge-plan',
       title: 'Cheapest charge plan',
       description: 'Plan the cheapest charging hours for tonight given spot prices.',
-      argsSchema: { vin: z.string().optional(), prices: z.string().optional() },
+      argsSchema: { vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.'), prices: z.string().optional().describe('Hourly spot prices as JSON [{startsAt, price}]; omit to be asked for them before planning.') },
       build(args) {
         const vin = shownVin(args?.vin);
         const prices = first(args?.prices);
@@ -86,7 +87,7 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
       name: 'departure-check',
       title: 'Departure readiness check',
       description: 'Check whether the car will be charged and preconditioned by your departure time.',
-      argsSchema: { vin: z.string().optional(), departureAt: z.string().optional() },
+      argsSchema: { vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.'), departureAt: z.string().optional().describe('Requested departure as ISO 8601 with zone, e.g. 2026-09-20T14:00:00+02:00; omit to use the next scheduled climate timer.') },
       build(args) {
         const vin = shownVin(args?.vin);
         const departureAt = first(args?.departureAt);
@@ -97,13 +98,34 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
     },
   ];
 
+  specs.push({
+    name: 'road-trip',
+    title: 'Road trip range check',
+    description: 'Check whether current range covers a trip distance, with an optional winter derate.',
+    argsSchema: {
+      vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.'),
+      distanceKm: z.string().optional().describe('One-way trip distance in km.'),
+      roundTrip: z.string().optional().describe('Set to "yes" for a round trip (distance there and back).'),
+      winter: z.string().optional().describe('Set to "yes" below freezing: applies a 20 percent cold-weather range derate, stated as an assumption.'),
+    },
+    build(args) {
+      const vin = shownVin(args?.vin);
+      const distanceKm = first(args?.distanceKm) ?? 'ask me for the one-way distance in km';
+      const roundTrip = (first(args?.roundTrip) ?? '').toLowerCase() === 'yes';
+      const winter = (first(args?.winter) ?? '').toLowerCase() === 'yes';
+      return message(
+        `Check whether my Polestar${vin ? ` (VIN ${vin})` : ''} can cover ${distanceKm} km${roundTrip ? ' each way (round trip)' : ''}${winter ? ', applying a 20 percent cold-weather derate' : ''}. Call plan_trip_range${winter ? ' with a winter derate and name it as an assumption' : ''} and say what to do if the range falls short.`,
+      );
+    },
+  });
+
   if (options.history) {
     specs.push(
       {
         name: 'battery-health-report',
         title: 'Battery health report',
         description: 'Degradation and charging-session report from recorded history.',
-        argsSchema: { vin: z.string().optional() },
+        argsSchema: { vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.') },
         build(args) {
           const vin = shownVin(args?.vin);
           return message(
@@ -115,7 +137,7 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
         name: 'weekly-digest',
         title: 'Weekly driving and charging digest',
         description: 'Summarize distance driven, energy added, and charging sessions over the last 7 days.',
-        argsSchema: { vin: z.string().optional() },
+        argsSchema: { vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.') },
         build(args) {
           const vin = shownVin(args?.vin);
           return message(
@@ -127,7 +149,7 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
         name: 'charging-cost',
         title: 'Charging cost summary',
         description: 'Estimate total charging cost over recorded sessions at a given electricity rate.',
-        argsSchema: { vin: z.string().optional(), rate: z.string().optional() },
+        argsSchema: { vin: z.string().optional().describe('Vehicle VIN; omit on a single-vehicle credential to use that car.'), rate: z.string().optional().describe('Electricity rate per kWh in your own currency; omit to be asked before costing.') },
         build(args) {
           const vin = shownVin(args?.vin);
           const rate = first(args?.rate);
@@ -141,11 +163,39 @@ export function promptSpecs(options: { history: boolean; redactVin?: boolean }):
   return specs;
 }
 
-export function registerPrompts(server: McpServer, specs: readonly PromptSpec[]): void {
+/**
+ * VIN completion for every prompt that takes one: the same masked vehicle list
+ * resources complete on, so a redacted transcript never leaks the identifier
+ * through the completion path either.
+ */
+export function promptVinCompleter(
+  client: Pick<PolestarClient, 'vehicles'>,
+  redactVin: boolean,
+): (value: string) => Promise<string[]> {
+  return async (value: string) => {
+    let vins: string[];
+    try {
+      vins = await client.vehicles();
+    } catch {
+      return [];
+    }
+    return vins.map((vin) => maskVin(vin, redactVin)).filter((vin) => vin.toLowerCase().includes(value.toLowerCase())).slice(0, 20);
+  };
+}
+
+export function registerPrompts(
+  server: McpServer,
+  specs: readonly PromptSpec[],
+  vinComplete?: (value: string) => Promise<string[]>,
+): void {
   for (const spec of specs) {
+    const shape = { ...(spec.argsSchema as Record<string, z.ZodTypeAny>) };
+    if (vinComplete !== undefined && shape.vin !== undefined) {
+      shape.vin = completable(shape.vin as z.ZodTypeAny, (value: unknown) => vinComplete(String(value ?? ''))) as typeof shape.vin;
+    }
     server.registerPrompt(
       spec.name,
-      { title: spec.title, description: spec.description, argsSchema: z.object(spec.argsSchema) },
+      { title: spec.title, description: spec.description, argsSchema: z.object(shape as z.ZodRawShape) },
       (args) => spec.build(args as Record<string, unknown> | undefined),
     );
   }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { extractChargingSessions, degradationSeries, HistoryStore } from '../src/history.js';
@@ -26,6 +26,25 @@ test('history store dedupes by metaEventId and queries by time', () => {
     const since = store.query('VINX', 'telemetry', 'battery', { sinceMs: t0 + 2 });
     assert.equal(since.length, 1);
   });
+});
+
+test('a failed append does not mark its metaEventId as seen', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'polestar-history-fail-'));
+  try {
+    const store = new HistoryStore(dir);
+    const record = { observedAt: 1_700_000_000_000, metaEventId: 'retry-me', data: { batteryChargeLevelPercentage: 50 } };
+    // Block the file path with a directory so the append throws (EISDIR).
+    mkdirSync(path.join(dir, 'VINX', 'telemetry-battery.jsonl'), { recursive: true });
+    assert.throws(() => store.append('VINX', 'telemetry', 'battery', record));
+    // Unblock and retry the same event: it must be recorded, not skipped as a dupe.
+    rmSync(path.join(dir, 'VINX', 'telemetry-battery.jsonl'), { recursive: true, force: true });
+    store.append('VINX', 'telemetry', 'battery', record);
+    const all = store.query('VINX', 'telemetry', 'battery');
+    assert.equal(all.length, 1);
+    assert.equal(all[0]!.metaEventId, 'retry-me');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('charging session extraction segments on charging status with gap tolerance', () => {

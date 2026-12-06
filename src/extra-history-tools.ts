@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { odometerMeters } from './domain-data.js';
 import { recordTimeMs, type HistoryRecord } from './history.js';
-import type { HistoryDeps } from './history-tools.js';
+import { formatArg, toCsv, type HistoryDeps } from './history-tools.js';
 import { maskVin } from './format.js';
 import { delegatedAccountArg, errorResult, text, vinArg, type VinArgs } from './tool-output.js';
+import { PolestarApiError } from './client.js';
 import { vehicleFor } from './vehicle-read.js';
 import type { ToolSpec } from './tools.js';
 import { renderTrips, reconstructTrips } from './trips.js';
@@ -36,7 +37,7 @@ export interface ExtraHistoryDeps extends HistoryDeps {
   backgroundSampling?: BackgroundSampling | undefined;
 }
 
-type TripArgs = VinArgs & { days?: number };
+type TripArgs = VinArgs & { days?: number; format?: string };
 type TimelineArgs = VinArgs & { hours?: number; limit?: number };
 type DigestArgs = VinArgs;
 
@@ -44,6 +45,7 @@ const tripArgs = {
   ...vinArg,
   ...delegatedAccountArg,
   days: z.number().positive().optional().describe('Look-back window in days (default 7).'),
+  ...formatArg,
 };
 
 const timelineArgs = {
@@ -116,7 +118,7 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
       name: 'get_trips',
       title: 'Trips from odometer history',
       description:
-        'Distance and movement spans reconstructed from recorded odometer readings (requires history with odometer sampling). A span is inferred between consecutive recordings, not a trip computer: a gap longer than 24 h is named instead of interpolated, an odometer reset contributes no distance, and fewer than 3 readings says so instead of reporting 0 km. Structured data: distanceMeters, trips, gaps, resets.',
+        'Distance and movement spans reconstructed from recorded odometer readings (pass format "csv" for spreadsheet rows; requires history with odometer sampling). A span is inferred between consecutive recordings, not a trip computer: a gap longer than 24 h is named instead of interpolated, an odometer reset contributes no distance, and fewer than 3 readings says so instead of reporting 0 km. Structured data: distanceMeters, trips, gaps, resets.',
       args: tripArgs,
       annotations: { readOnlyHint: true, openWorldHint: false },
       run: async (args: TripArgs, ctx) => {
@@ -127,7 +129,21 @@ export function extraHistoryToolSpecs(deps: ExtraHistoryDeps): ToolSpec[] {
           const days = args?.days ?? 7;
           const sinceMs = now - days * 86_400_000;
           const records = deps.store.query(found.vehicle.vin, 'telemetry', 'odometer', { sinceMs, newestFirst: false });
+          if (args?.format !== undefined && args.format !== 'csv') {
+            throw new PolestarApiError('INVALID_FORMAT', `format must be "csv" or omitted; got ${JSON.stringify(args.format)}.`, 400);
+          }
           const trips = reconstructTrips(odometerSamples(records));
+          if (args?.format === 'csv') {
+            const rows = trips.trips.map((trip) => ({
+              startedAt: new Date(trip.startedAt).toISOString(),
+              endedAt: new Date(trip.endedAt).toISOString(),
+              distanceMeters: trip.distanceMeters,
+              startOdometerMeters: trip.startOdometerMeters,
+              endOdometerMeters: trip.endOdometerMeters,
+              sampleCount: trip.sampleCount,
+            }));
+            return text(toCsv(rows), { vin: maskVin(found.vehicle.vin, deps.redactVin), data: { windowDays: days, sampleCount: trips.sampleCount, distanceMeters: trips.distanceMeters, trips: trips.trips, gaps: trips.gaps, resets: trips.resets } });
+          }
           const lines = renderTrips(trips, deps.units);
           if (!trips.sufficient) lines.push(emptyHistorySentence);
           return text(lines.join('\n'), {

@@ -63,6 +63,11 @@ export interface ToolDeps {
    * the client's own check.
    */
   allowLocation?: boolean;
+  /**
+   * Local tariff file used as the default plan_cheapest_charge price curve when
+   * the caller passes no prices. Optional on the type for the same reason.
+   */
+  tariffFile?: string | undefined;
   nowMs?: () => number;
 }
 

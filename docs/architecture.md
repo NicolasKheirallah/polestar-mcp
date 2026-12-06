@@ -140,3 +140,10 @@ In fixture mode the retry layer is skipped (replays are free) and the cache is d
 - **Fixture honesty.** A missing fixture must never read as "the vehicle reports nothing", and fixture mode must never touch a live credential file. Both choices keep the null rule and the auth lifecycle falsifiable in tests.
 - **Read-only by construction.** No tool mutates state because the documented v1 API publishes no write endpoints. `POLESTAR_ENABLE_WRITES` registers nothing today; it is the deliberate opt-in future write tools will slot behind.
 - **HTTP mode with a loopback guard.** The same engine serves stdio and HTTP, but a server that reads vehicle location must not come up unauthenticated on a shared network, so the non-loopback bind requires a bearer token.
+
+## Non-goals, recorded so they are not re-litigated per release
+
+- **Multi-credential fleet mode.** One process holds one credential (one budget meter, one token provider, one history root) because the trust boundary is the operating system user account. A fleet mode would need per-credential meters, providers and stores, which is a different product, not a feature.
+- **Push notifications.** The server cannot wake a client; the sampler records, `polestar_status` reports, and clients poll. Anything that claims to notify on an event needs a transport this server does not have.
+- **Price fetching.** The planner takes prices as an argument or from the local `POLESTAR_TARIFF_FILE`. Fetching tariffs over the network would break the offline and no-egress properties stated in `SECURITY.md`.
+- **Geofence alerts.** Arrival and departure detection would need continuous position polling against the shared daily quota on the most sensitive store this server holds. The timeline answers "where was it" from recorded history instead.

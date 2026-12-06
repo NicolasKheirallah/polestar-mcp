@@ -5,6 +5,57 @@ All notable changes to this project. The format follows
 
 ## Unreleased
 
+## 0.5.0
+
+### Added
+
+- Prompt VIN completion and described arguments (`src/prompts.ts`, `src/server.ts`):
+  every prompt argument carries a description and `vin` completes from the
+  credential's vehicles via the SDK `completable` helper, masked when
+  `POLESTAR_REDACT_VIN=1`. New always-registered `road-trip` prompt wiring
+  distance, round-trip, and an optional 20 percent winter derate to
+  `plan_trip_range` (29 default tools, 42 with history).
+- Least-privilege scope advice: `get_scope_advice` (`src/system-tools.ts`) maps
+  `POLESTAR_TOOLSETS` groups to the Domain scopes those tools read, printing a
+  `POLESTAR_SCOPES` line that stops minting the full 15-scope token.
+- Local tariff file: `POLESTAR_TARIFF_FILE` (`src/config.ts`, `src/advisor-tools.ts`)
+  names a JSON price curve (`[{startsAt, price}, ...]` or `{"default": [...]}`)
+  used as the default `plan_cheapest_charge` curve when the caller passes no
+  prices. Read per plan call; the planner still never fetches prices over the
+  network.
+- Three history analytics tools (`src/history-tools.ts`, 13 history tools total):
+  `get_efficiency_trend` (consumption slope with a 95 percent interval past 90
+  days), `get_vampire_drain` (parked loss from odometer bookends), and
+  `get_charge_curve` (mean charging power per 10 percent SoC band, thin bands
+  marked). CSV export (`format: "csv"`) on `get_history`,
+  `get_charging_sessions`, and `get_trips` returns the same rows as
+  comma-separated values.
+- Battery-health MCP Apps widget: `ui://polestar/battery-health`
+  (`src/ui-apps.ts`) bound to `get_degradation_report`, same zero-CDN pattern
+  as the car-status and charge-plan widgets.
+- `polestar_status` attention line (`src/system-tools.ts`): with history enabled
+  it names health warnings recorded in the last day from the local store, no
+  live call spent.
+- Availability-gated sampling (`src/server.ts`, `src/sampler.ts`): the sampler
+  reads availability first and skips an unreachable car for the round, logging
+  the skip; unreadable availability fails open. `POLESTAR_LOG=json` emits one
+  JSON object per stderr line for log tailing.
+- `mcpb/icon.svg` and manifest `icon` field; the desktop-bundle checklist no
+  longer waits on artwork.
+
+### Fixed
+
+- The planner prices an hourly slot from the latest interval at or before the
+  slot start instead of the file's first covering interval, so a 15-minute
+  tariff curve prices the slot from its most recent quarter
+  (`src/planner.ts`).
+- `HistoryStore.append` records the dedupe id only after the durable write, so
+  a failed append no longer marks its `metaEventId` as seen
+  (`src/history.ts`, regression test in `test/history.test.ts`).
+- History tools list pagination, resource fleet bound, and the stateless
+  subscribe refusal now name the alternative (`get_timeline`, history polling,
+  `get_fleet_status`) instead of stopping at the refusal.
+
 ## 0.4.0
 
 ### Added

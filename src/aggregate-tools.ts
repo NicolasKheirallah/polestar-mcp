@@ -601,7 +601,7 @@ export function aggregateToolSpecs(deps: ToolDeps): ToolSpec[] {
     name: 'get_fleet_status',
     title: 'Get fleet status',
     description:
-        'One-call summary across all visible vehicles (up to 10): charge level, range, lock and alarm state, and active warning count from cached battery, exterior, and health reads. Unreported domains per vehicle are named explicitly.',
+        'One-call summary across all visible vehicles (up to 10): charge level, range, lock and alarm state, and active warning count from cached battery, exterior, and health reads (about 3 cached reads per vehicle, live only on a cold cache). Unreported domains per vehicle are named explicitly; past 10 vehicles the tool names the truncation instead of silently dropping cars.',
     args: { ...delegatedAccountArg },
     annotations: { readOnlyHint: true, openWorldHint: true },
     run: async (args: { delegated_account_id?: string }) => {

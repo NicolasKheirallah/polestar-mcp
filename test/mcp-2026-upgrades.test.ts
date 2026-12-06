@@ -8,7 +8,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { buildEngine, createFetchHandler, createMcpServer } from '../src/server.js';
 import { decideBind } from '../src/bind.js';
 import { InvalidConfigError, loadConfig } from '../src/config.js';
-import { CAR_STATUS_UI_URI, CHARGE_PLAN_UI_URI, MCP_APP_MIME_TYPE, UI_APP_RESOURCES } from '../src/ui-apps.js';
+import { BATTERY_HEALTH_UI_URI, CAR_STATUS_UI_URI, CHARGE_PLAN_UI_URI, MCP_APP_MIME_TYPE, UI_APP_RESOURCES } from '../src/ui-apps.js';
 import { aggregateToolSpecs } from '../src/aggregate-tools.js';
 import { advisorToolSpecs } from '../src/advisor-tools.js';
 import { toolSpec } from '../src/tools.js';
@@ -73,7 +73,7 @@ async function withRpcSession(
 }
 
 test('MCP Apps ui:// resources are registered and bound via _meta.ui.resourceUri', async () => {
-  assert.equal(UI_APP_RESOURCES.length, 2);
+  assert.equal(UI_APP_RESOURCES.length, 3);
   for (const res of UI_APP_RESOURCES) {
     assert.ok(res.uri.startsWith('ui://polestar/'));
     assert.equal(res.mimeType, MCP_APP_MIME_TYPE);
@@ -94,6 +94,21 @@ test('MCP Apps ui:// resources are registered and bound via _meta.ui.resourceUri
     const uris = resources.map((r) => r.uri);
     assert.ok(uris.includes(CAR_STATUS_UI_URI));
     assert.ok(uris.includes(CHARGE_PLAN_UI_URI));
+    assert.ok(uris.includes(BATTERY_HEALTH_UI_URI));
+
+  });
+
+  await withRpcSession({ POLESTAR_HISTORY_DIR: mkdtempSync(join(tmpdir(), 'polestar-ui-health-')) }, async (request) => {
+    const listedTools = await request('tools/list');
+    const tools = (listedTools.tools ?? []) as Array<{ name: string; _meta?: { ui?: { resourceUri?: string } } }>;
+    const healthTool = tools.find((t) => t.name === 'get_degradation_report');
+    assert.equal(healthTool?._meta?.ui?.resourceUri, BATTERY_HEALTH_UI_URI, 'the degradation tool binds the battery-health widget');
+
+    const healthRead = await request('resources/read', { uri: BATTERY_HEALTH_UI_URI });
+    const healthContents = (healthRead.contents ?? []) as Array<{ mimeType?: string; text?: string }>;
+    assert.equal(healthContents.length, 1);
+    assert.equal(healthContents[0]?.mimeType, MCP_APP_MIME_TYPE);
+    assert.match(healthContents[0]?.text ?? '', /Battery Health/);
 
     const read = await request('resources/read', { uri: CAR_STATUS_UI_URI });
     const contents = (read.contents ?? []) as Array<{ mimeType?: string; text?: string }>;
@@ -160,9 +175,9 @@ test('plan_trip_range evaluates feasible and infeasible trips with reserve and d
   assert.equal(longData.effectiveRangeKm, 136);
 });
 
-test('starter prompts include departure-check, weekly-digest, and charging-cost', () => {
+test('starter prompts include departure-check, road-trip, weekly-digest, and charging-cost', () => {
   const baseNames = promptSpecs({ history: false }).map((p) => p.name);
-  assert.deepEqual(baseNames, ['car-status', 'charge-plan', 'departure-check']);
+  assert.deepEqual(baseNames, ['car-status', 'charge-plan', 'departure-check', 'road-trip']);
 
   const withHistory = promptSpecs({ history: true });
   const historyNames = withHistory.map((p) => p.name);
@@ -170,6 +185,7 @@ test('starter prompts include departure-check, weekly-digest, and charging-cost'
     'car-status',
     'charge-plan',
     'departure-check',
+    'road-trip',
     'battery-health-report',
     'weekly-digest',
     'charging-cost',
@@ -199,7 +215,7 @@ test('POLESTAR_TOOLSETS filters exposed tools and rejects unknown names', () => 
   });
   const surfaceNoHistory = createMcpServer(engineNoHistoryTools);
   assert.ok(!surfaceNoHistory.toolNames.includes('get_history'));
-  assert.equal(surfaceNoHistory.promptNames.length, 3);
+  assert.equal(surfaceNoHistory.promptNames.length, 4);
 });
 
 test('POLESTAR_SAMPLE_DOMAINS validates names and rejects unknown Domains', () => {

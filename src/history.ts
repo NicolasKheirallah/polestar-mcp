@@ -9,6 +9,7 @@ import {
   renameSync,
   unlinkSync,
   openSync,
+  readdirSync,
   readSync,
   closeSync,
 } from 'node:fs';
@@ -110,8 +111,11 @@ export class HistoryStore {
     if (record.metaEventId !== undefined && record.metaEventId === lastId) return;
     const line = JSON.stringify(record) + '\n';
     this.pruneIfNeeded(file, Buffer.byteLength(line));
-    if (record.metaEventId !== undefined) this.lastEventId.set(file, record.metaEventId);
     appendFileSync(file, line, { mode: 0o600 });
+    // Record the dedupe id only after the durable write: a failed append must
+    // not mark the event as seen, or the same observation would be skipped on
+    // retry. A restart recovers via tailEventId in any case.
+    if (record.metaEventId !== undefined) this.lastEventId.set(file, record.metaEventId);
     this.tighten(file, 0o600);
   }
 
@@ -161,6 +165,17 @@ export class HistoryStore {
         // Temp file may not exist if writeFileSync failed before creation.
       }
       throw err;
+    }
+  }
+
+  /** Vehicle ids with a history directory under this store. Directory names only, no reads. */
+  vehicleIds(): string[] {
+    try {
+      return readdirSync(this.rootDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^[A-Za-z0-9]+$/.test(entry.name))
+        .map((entry) => entry.name.toUpperCase());
+    } catch {
+      return [];
     }
   }
 

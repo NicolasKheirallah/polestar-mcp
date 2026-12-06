@@ -4,6 +4,7 @@ import {
   extractChargingSessions,
   HistoryStore,
   linearTrend,
+  median,
   odometerRate,
   recordTimeMs,
   type HistoryRecord,
@@ -11,21 +12,40 @@ import {
 import { buildCostLedger, type PriceSlot } from './cost-ledger.js';
 import { PolestarApiError } from './client.js';
 import { DOMAINS, findDomain } from './domains.js';
-import { ampLimitA, healthView, numberField, pendingAmpLimitA, targetSoc } from './domain-data.js';
+import { ampLimitA, batteryView, healthView, isChargingStatus, numberField, pendingAmpLimitA, targetSoc } from './domain-data.js';
 import { activeWarnings, fromKm, maskVin } from './format.js';
 import { delegatedAccountArg, errorResult, text, vinArg, type ToolDeps, type VinArgs } from './tool-output.js';
 import { vehicleFor } from './vehicle-read.js';
+import { BATTERY_HEALTH_UI_URI } from './ui-apps.js';
 import type { ToolSpec } from './tools.js';
 
 /** get_history names the Domain to read, as `kind/name`. */
-type HistoryArgs = VinArgs & { domain?: string; hours?: number; limit?: number; offset?: number; before?: string };
+type HistoryArgs = VinArgs & { domain?: string; hours?: number; limit?: number; offset?: number; before?: string; format?: string };
 /** The trend tools take a look-back instead. */
 type SinceArgs = VinArgs & { days?: number };
+type SessionsArgs = SinceArgs & { format?: string };
 /** The cost tool adds caller prices and the capacity and efficiency they rest on. */
 type CostArgs = SinceArgs & { prices?: PriceSlot[]; capacityKwh?: number; efficiency?: number };
 
 export interface HistoryDeps extends ToolDeps {
   store: HistoryStore;
+}
+
+/** One shared export shape: text for the model, CSV for a spreadsheet, same rows as the structured data. */
+export const formatArg = {
+  format: z.string().optional().describe('Set to "csv" for comma-separated rows instead of prose; the same rows as the structured data.'),
+};
+
+/** Render row objects as CSV: header from first-seen key order, objects as JSON, quoting per RFC 4180. */
+export function toCsv(rows: readonly Record<string, unknown>[]): string {
+  const keys: string[] = [];
+  for (const row of rows) for (const key of Object.keys(row)) if (!keys.includes(key)) keys.push(key);
+  const cell = (value: unknown): string => {
+    if (value === null || value === undefined) return '';
+    const raw = typeof value === 'object' ? JSON.stringify(value) : String(value);
+    return /[",\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw;
+  };
+  return [keys.join(','), ...rows.map((row) => keys.map((key) => cell(row[key])).join(','))].join('\n');
 }
 
 /** The default page size, unchanged from before paging existed. */
@@ -49,12 +69,18 @@ const historyArgs = {
   limit: z.number().int().positive().optional().describe(`Max records to return (default ${DEFAULT_HISTORY_LIMIT}).`),
   offset: z.number().int().min(0).optional().describe('Skip this many records after the time filter, for paging older records.'),
   before: z.string().optional().describe('Only records whose displayed time is before this ISO 8601 timestamp (exclusive), for paging.'),
+  ...formatArg,
 };
 
 const sinceArgs = {
   ...vinArg,
   ...delegatedAccountArg,
   days: z.number().positive().optional().describe('Only consider the last N days.'),
+};
+
+const sessionsArgs = {
+  ...sinceArgs,
+  ...formatArg,
 };
 
 const costArgs = {
@@ -305,6 +331,16 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
             data: renderHistorySample(spec.kind, spec.name, recordOf(record.data) ?? {}),
           })),
         };
+        if (args?.format !== undefined && args.format !== 'csv') {
+          throw new PolestarApiError('INVALID_FORMAT', `format must be "csv" or omitted; got ${JSON.stringify(args.format)}.`, 400);
+        }
+        if (args?.format === 'csv') {
+          const rows = page.map((record) => ({
+            observedAt: new Date(recordTimeMs(record)).toISOString(),
+            ...(recordOf(record.data) ?? {}),
+          }));
+          return text(toCsv(rows), { vin: envelopeVin, data: pageData });
+        }
         if (!more) return text(body, { vin: envelopeVin, data: pageData });
         const oldestShown = page.length > 0 ? new Date(recordTimeMs(page[page.length - 1]!)).toISOString() : undefined;
         const hint = oldestShown !== undefined
@@ -324,6 +360,7 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
         'Trend of the battery\'s implied full-charge range and implied pack capacity over recorded history (range/SoC and dischargeInfo.energyAvailable/SoC). Estimates, not verdicts, range depends on conditions. Requires history and at least a week of it.',
     args: sinceArgs,
     annotations: { readOnlyHint: true },
+    _meta: { ui: { resourceUri: BATTERY_HEALTH_UI_URI } },
     run: async (args: SinceArgs, ctx) => {
       try {
         const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-degradation', { verifyOwnership: true });
@@ -432,10 +469,10 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
     name: 'get_charging_sessions',
     title: 'Charging sessions from history',
     description:
-        'Reconstructed AC/DC charging sessions from recorded battery samples: start, the span between the first and last charging sample (gaps included, so it is not a duration), peak power when the car reported it, and max SoC reached. Requires history with battery sampling.',
-    args: sinceArgs,
+        'Reconstructed AC/DC charging sessions from recorded battery samples: start, the span between the first and last charging sample (gaps included, so it is not a duration), peak power when the car reported it, and max SoC reached. Pass format "csv" for spreadsheet rows. Requires history with battery sampling.',
+    args: sessionsArgs,
     annotations: { readOnlyHint: true },
-    run: async (args: SinceArgs, ctx) => {
+    run: async (args: SessionsArgs, ctx) => {
       try {
         const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-sessions', { verifyOwnership: true });
         if (!found.ok) return found.result;
@@ -448,6 +485,22 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
             vin: maskVin(vin, deps.redactVin),
             data: { count: 0, sessions: [] },
           });
+        }
+        if (args?.format !== undefined && args.format !== 'csv') {
+          throw new PolestarApiError('INVALID_FORMAT', `format must be "csv" or omitted; got ${JSON.stringify(args.format)}.`, 400);
+        }
+        if (args?.format === 'csv') {
+          const rows = sessions.map((s) => ({
+            startedAt: new Date(s.startedAt).toISOString(),
+            lastSeenAt: new Date(s.lastSeenAt).toISOString(),
+            activeSeconds: s.activeSeconds,
+            ...(s.peakPowerWatts !== undefined ? { peakPowerWatts: s.peakPowerWatts } : {}),
+            ...(s.startChargeLevelPct !== undefined ? { startChargeLevelPct: s.startChargeLevelPct } : {}),
+            ...(s.endChargeLevelPct !== undefined ? { endChargeLevelPct: s.endChargeLevelPct } : {}),
+            ...(s.maxChargeLevelPct !== undefined ? { maxChargeLevelPct: s.maxChargeLevelPct } : {}),
+            sampleCount: s.sampleCount,
+          }));
+          return text(toCsv(rows), { vin: maskVin(vin, deps.redactVin), data: { count: sessions.length, sessions } });
         }
         const lines = [`${sessions.length} session(s):`];
         for (const s of sessions) {
@@ -748,6 +801,176 @@ export function historyToolSpecs(deps: HistoryDeps): ToolSpec[] {
       }
     },
   },
+
+  {
+    name: 'get_efficiency_trend',
+    title: 'Driving efficiency trend',
+    description:
+      'Trend of reported average consumption (kWh/100km) over recorded battery history, with a 95 percent interval when the span allows one. Estimates, not verdicts: consumption depends on temperature, speed and trip mix, none of which the API reports. Requires history and at least 8 consumption samples.',
+    args: sinceArgs,
+    annotations: { readOnlyHint: true },
+    run: async (args: SinceArgs, ctx) => {
+      try {
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-efficiency', { verifyOwnership: true });
+        if (!found.ok) return found.result;
+        const vin = found.vehicle.vin;
+        const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
+        const samples = deps.store.batteryChronological(vin, sinceMs);
+        const points: { at: number; y: number }[] = [];
+        for (const sample of samples) {
+          const stored = sample.data;
+          if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) continue;
+          const consumption = batteryView(stored as Record<string, unknown>).consumptionKwhPer100Km;
+          if (consumption !== undefined && Number.isFinite(consumption) && consumption > 0) {
+            points.push({ at: recordTimeMs(sample), y: consumption });
+          }
+        }
+        if (points.length < 8) {
+          return text(`Only ${points.length} consumption sample(s) recorded, need at least 8. History accrues while the server runs with history enabled.`);
+        }
+        const firstAt = points[0]!.at;
+        const spanDays = (points[points.length - 1]!.at - firstAt) / 86_400_000;
+        const trendPoints = points.map((point) => ({ x: (point.at - firstAt) / 86_400_000, y: point.y }));
+        const lines = [`${points.length} consumption samples over ${spanDays.toFixed(1)} days (latest ${points[points.length - 1]!.y} kWh/100km)`];
+        if (spanDays < MIN_INTERVAL_TREND_DAYS) {
+          lines.push(`A trend with an interval needs at least ${MIN_INTERVAL_TREND_DAYS} days of history; this series spans ${Math.round(spanDays)} days, so no slope is reported yet.`);
+        } else {
+          const trend = linearTrend(trendPoints);
+          if (trend === undefined) {
+            lines.push('No slope: the samples share one timestamp, so there is nothing to trend over.');
+          } else {
+            lines.push(`Consumption trend: ${trend.slopePerMonth >= 0 ? '+' : ''}${trend.slopePerMonth.toFixed(2)} kWh/100km per month (95 percent interval ${trend.monthlyLow.toFixed(2)} to ${trend.monthlyHigh.toFixed(2)}, n=${trend.n}).`);
+            lines.push(trend.excludesZero ? 'The interval excludes zero, so consumption is changing.' : 'The interval includes zero, so no change is established.');
+            lines.push('Confounders: temperature, speed, trip mix and tyre changes move consumption without any battery change.');
+          }
+        }
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { sampleCount: points.length, spanDays: Math.round(spanDays * 10) / 10 },
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  },
+
+  {
+    name: 'get_vampire_drain',
+    title: 'Parked energy loss',
+    description:
+      'Overnight and multi-day parked loss from recorded odometer and battery history: episodes where the odometer did not move, with the SoC drop across each episode. Requires history with odometer and battery sampling.',
+    args: sinceArgs,
+    annotations: { readOnlyHint: true },
+    run: async (args: SinceArgs, ctx) => {
+      try {
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-drain', { verifyOwnership: true });
+        if (!found.ok) return found.result;
+        const vin = found.vehicle.vin;
+        const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
+        const odoRecords = deps.store.query(vin, 'telemetry', 'odometer', { ...(sinceMs !== undefined ? { sinceMs } : {}), newestFirst: false });
+        const odo: { at: number; meters: number }[] = [];
+        for (const record of odoRecords) {
+          const stored = record.data;
+          if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) continue;
+          const meters = (stored as Record<string, unknown>).odometerMeters;
+          if (typeof meters === 'number' && Number.isFinite(meters)) odo.push({ at: recordTimeMs(record), meters });
+        }
+        odo.sort((a, b) => a.at - b.at);
+        const bat = deps.store.batteryChronological(vin, sinceMs).map((sample) => {
+          const stored = sample.data;
+          const soc = stored !== null && typeof stored === 'object' && !Array.isArray(stored)
+            ? batteryView(stored as Record<string, unknown>).chargeLevelPct
+            : undefined;
+          return { at: recordTimeMs(sample), soc };
+        }).filter((s): s is { at: number; soc: number } => s.soc !== undefined);
+        const episodes: { start: string; end: string; days: number; lossPct: number; perDay: number }[] = [];
+        for (let i = 1; i < odo.length; i++) {
+          const prev = odo[i - 1]!;
+          const cur = odo[i]!;
+          const gapDays = (cur.at - prev.at) / 86_400_000;
+          if (cur.meters !== prev.meters || gapDays < 0.25 || gapDays > 14) continue;
+          const before = [...bat].reverse().find((s) => s.at <= prev.at + 3_600_000);
+          const after = bat.find((s) => s.at >= cur.at - 3_600_000);
+          if (before === undefined || after === undefined || after.soc > before.soc) continue;
+          const loss = before.soc - after.soc;
+          episodes.push({
+            start: new Date(prev.at).toISOString(),
+            end: new Date(cur.at).toISOString(),
+            days: Math.round(gapDays * 10) / 10,
+            lossPct: Math.round(loss * 10) / 10,
+            perDay: Math.round((loss / gapDays) * 100) / 100,
+          });
+        }
+        if (episodes.length === 0) {
+          return text('No parked episodes with usable SoC bookends in the recorded history. Drain needs two odometer reads with the same value at least 6 hours apart, plus battery samples near both ends.');
+        }
+        const rates = episodes.map((e) => e.perDay).sort((a, b) => a - b);
+        const medianRate = median(rates) ?? rates[Math.floor(rates.length / 2)]!;
+        const lines = [`${episodes.length} parked episode(s), median loss ${medianRate.toFixed(2)} percent per day:`];
+        for (const e of episodes) {
+          lines.push(`• ${e.start} to ${e.end} (${e.days} d): ${e.lossPct}% lost, ${e.perDay.toFixed(2)} percent per day`);
+        }
+        lines.push('Charging or driving inside an episode excludes it; a software update or a 12V top-up can read as extra loss.');
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { count: episodes.length, medianLossPctPerDay: Math.round(medianRate * 100) / 100, episodes },
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  },
+
+  {
+    name: 'get_charge_curve',
+    title: 'Charging power curve',
+    description:
+      'Mean reported charging power per 10 percent SoC band from recorded charging samples. Names taper and marks thin bands. Requires history with battery sampling while charging.',
+    args: sinceArgs,
+    annotations: { readOnlyHint: true },
+    run: async (args: SinceArgs, ctx) => {
+      try {
+        const found = await vehicleFor(deps, ctx, args ?? {}, 'pick-vehicle-curve', { verifyOwnership: true });
+        if (!found.ok) return found.result;
+        const vin = found.vehicle.vin;
+        const sinceMs = args?.days !== undefined ? (deps.nowMs?.() ?? Date.now()) - args.days * 86_400_000 : undefined;
+        const samples = deps.store.batteryChronological(vin, sinceMs);
+        const bands = new Map<number, { watts: number[] }>();
+        for (const sample of samples) {
+          const stored = sample.data;
+          if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) continue;
+          const view = batteryView(stored as Record<string, unknown>);
+          if (view.chargeLevelPct === undefined || view.powerWatts === undefined || view.powerWatts <= 0) continue;
+          if (!isChargingStatus(view.status) && view.powerWatts <= 0) continue;
+          const band = Math.min(90, Math.floor(view.chargeLevelPct / 10) * 10);
+          const entry = bands.get(band) ?? { watts: [] };
+          entry.watts.push(view.powerWatts);
+          bands.set(band, entry);
+        }
+        if (bands.size === 0) {
+          return text('No charging samples with both SoC and power in the recorded history. The curve needs battery records taken while the car reports charging power.');
+        }
+        const rows = [...bands.entries()]
+          .map(([band, entry]) => ({
+            bandStart: band,
+            bandEnd: band + 10,
+            meanKw: Math.round((entry.watts.reduce((a, b) => a + b, 0) / entry.watts.length / 1000) * 10) / 10,
+            n: entry.watts.length,
+          }))
+          .sort((a, b) => a.bandStart - b.bandStart);
+        const lines = [`Charging power by SoC band (${rows.length} band(s)):`];
+        for (const row of rows) {
+          lines.push(`• ${row.bandStart}-${row.bandEnd}%: ${row.meanKw} kW mean over ${row.n} sample(s)${row.n < 3 ? ' (thin, treat as indicative)' : ''}`);
+        }
+        return text(lines.join('\n'), {
+          vin: maskVin(vin, deps.redactVin),
+          data: { bands: rows },
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  },
   ];
 }
 
@@ -759,4 +982,7 @@ export const historyToolNames = [
   'get_warning_changes',
   'get_service_forecast',
   'get_settings_history',
+  'get_efficiency_trend',
+  'get_vampire_drain',
+  'get_charge_curve',
 ];

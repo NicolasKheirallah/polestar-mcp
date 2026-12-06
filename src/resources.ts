@@ -150,7 +150,7 @@ export function registerResources(
     server.registerResource(
       `Vehicle ${kind} domains`,
       template,
-      { description: `Live ${kind} for one vehicle and domain, humanized. The URI keeps the raw VIN.`, mimeType: 'text/plain' },
+      { description: `Live ${kind} for one vehicle and domain, humanized. The URI keeps the raw VIN. Large fleets list one entry per vehicle and domain (10 vehicles is 150 entries); prefer get_fleet_status for a one-call summary.`, mimeType: 'text/plain' },
       (uri, variables) => readVehicleResource(deps, kind, uri, variables as ResourceVariables),
     );
   }

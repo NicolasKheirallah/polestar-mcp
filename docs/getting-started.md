@@ -94,8 +94,9 @@ The server knows exactly which `POLESTAR_*` variables exist. When you set one it
 | `POLESTAR_BUDGET` | 10000 | Daily live-call ceiling. The server fails closed at the limit |
 | `POLESTAR_BUDGET_PER_MINUTE` | 100 | Rolling per-minute ceiling the API also publishes (100 req/min). Waits it out rather than failing |
 | `POLESTAR_BUDGET_LEDGER` | unset | Absolute path to a JSON file for the daily call count, so restarts and extra processes share one allowance. Unset keeps it in memory |
-| `POLESTAR_CACHE` | on | `off` (or `disabled`, `0`, `false`) disables the response cache |
+| `POLESTAR_CACHE` | on | `off` (or `disabled`, `0`, `false`) disables the response cache, for example `POLESTAR_CACHE=off`. Budget metering and retries stay on. Note the polarity: like `POLESTAR_ALLOW_LOCATION=0`, a falsey value turns the named feature off |
 | `POLESTAR_SCOPES` | all domain scopes | Space- or comma-separated scope override for the token request |
+| `POLESTAR_TARIFF_FILE` | unset | Absolute path to a local JSON tariff file (`[{startsAt, price}, ...]` or `{"default": [...]}`) used as the default price curve by `plan_cheapest_charge` when the caller passes no prices. Read per plan call; the planner never fetches prices over the network |
 | `POLESTAR_HISTORY_DIR` | unset | Enable the local history store and background sampler in this directory |
 | `POLESTAR_HISTORY_SAMPLE_SECONDS` | 600 | Seconds between sampler rounds (clamped 60 to 3600) |
 | `POLESTAR_SAMPLE` | off | `1` (or `true`, `on`) actually runs the background sampler. Off by default: polling spends the shared quota |
@@ -105,7 +106,7 @@ The server knows exactly which `POLESTAR_*` variables exist. When you set one it
 | `POLESTAR_REDACT_VIN` | off | `1` (or `true`, `on`) masks VINs in tool output and in the structured envelope (first 3 and last 3 characters). `raw:true` is the exception: the payload comes back exactly as the API sent it, VIN included |
 | `POLESTAR_ALLOW_LOCATION` | on | `0` (or `false`, `off`, `disabled`) makes `get_location` refuse and strips coordinates from aggregates |
 | `POLESTAR_UNITS` | km | `mi` (or `miles`) for humanized distances |
-| `POLESTAR_LOG` | normal | `debug` enables verbose stderr diagnostics |
+| `POLESTAR_LOG` | normal | `debug` enables verbose stderr diagnostics; `json` emits one JSON object per stderr line for log tailing |
 | `POLESTAR_ENABLE_WRITES` | off | Scaffold for future write endpoints; registers nothing today |
 | `POLESTAR_HTTP_PORT` | 0 (stdio) | 1 to 65535 serves the same surface over Streamable HTTP instead of stdio |
 | `POLESTAR_HTTP_HOST` | 127.0.0.1 | HTTP bind address |

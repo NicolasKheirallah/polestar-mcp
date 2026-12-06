@@ -32,6 +32,7 @@ const aggregateTools = [
   'get_departure_readiness',
   'plan_trip_range',
   'polestar_status',
+  'get_scope_advice',
 ];
 
 const client = StdioMcpClient.spawn(['--import', 'tsx', 'src/server.ts'], {
@@ -157,7 +158,7 @@ try {
   // Prompts: six starters registered and retrievable (3 base + 3 history).
   const prompts = await client.request('prompts/list', {});
   const promptNames = ((prompts.result?.prompts as { name: string }[] | undefined) ?? []).map((p) => p.name).sort();
-  if (JSON.stringify(promptNames) !== JSON.stringify(['battery-health-report', 'car-status', 'charge-plan', 'charging-cost', 'departure-check', 'weekly-digest'])) {
+  if (JSON.stringify(promptNames) !== JSON.stringify(['battery-health-report', 'car-status', 'charge-plan', 'charging-cost', 'departure-check', 'road-trip', 'weekly-digest'])) {
     throw new Error(`prompt mismatch: ${promptNames.join(', ')}`);
   }
 

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { planCheapestCharge, type PriceSlot } from './planner.js';
 import { ampLimitA, batteryView, chargeWindow, targetSoc, type ChargeWindow } from './domain-data.js';
@@ -14,7 +15,8 @@ const planArgs = {
   ...delegatedAccountArg,
   prices: z
     .array(z.object({ startsAt: z.string(), price: z.number() }))
-    .describe('Hourly prices from your spot-price provider: [{startsAt: "2026-09-19T22:00:00+02:00", price: 0.42}, ...]. Prices are in your own currency per kWh; the answer names that unit back.'),
+    .optional()
+    .describe('Hourly prices from your spot-price provider: [{startsAt: "2026-09-19T22:00:00+02:00", price: 0.42}, ...]. Omit when POLESTAR_TARIFF_FILE names a local tariff file and the file curve is used instead. Prices are in your own currency per kWh; the answer names that unit back.'),
   phases: z.number().int().min(1).max(3).optional().describe('AC phases at your charger (default 3, Swedish 400V three-phase). A voltage the car reports is treated as line-to-line.'),
   capacityKwh: z
     .number()
@@ -25,10 +27,36 @@ const planArgs = {
 
 type PlanArgs = {
   vin?: string;
-  prices: PriceSlot[];
+  prices?: PriceSlot[];
   phases?: number;
   capacityKwh?: number;
 };
+
+/**
+ * Default price curve from the local tariff file. The file holds either an
+ * array of {startsAt, price} or an object whose "default" key (else its first
+ * array-valued key) holds one, so a hand-written single-rate file and a
+ * multi-profile file both work. Read per call so tariff edits need no restart.
+ */
+export function tariffCurve(tariffFile: string): PriceSlot[] {
+  const raw = readFileSync(tariffFile, 'utf8');
+  const parsed: unknown = JSON.parse(raw);
+  const slots: unknown = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, unknown>).default ?? Object.values(parsed as Record<string, unknown>).find(Array.isArray)
+      : undefined;
+  if (!Array.isArray(slots)) throw new Error(`tariff file ${tariffFile} holds no price array (expected [{startsAt, price}, ...] or {"default": [...]}).`);
+  const out: PriceSlot[] = [];
+  for (const entry of slots) {
+    const slot = entry as { startsAt?: unknown; price?: unknown };
+    if (typeof slot?.startsAt === 'string' && typeof slot?.price === 'number' && Number.isFinite(slot.price)) {
+      out.push({ startsAt: slot.startsAt, price: slot.price });
+    }
+  }
+  if (out.length === 0) throw new Error(`tariff file ${tariffFile} holds no usable {startsAt, price} slots.`);
+  return out;
+}
 
 const departureArgs = {
   ...vinArg,
@@ -261,8 +289,26 @@ export function advisorToolSpecs(deps: ToolDeps): ToolSpec[] {
           // Power, capacity and efficiency come from the same model
           // get_charging_estimate uses, so the two tools cannot disagree about
           // one car or about the wall-to-battery loss.
+          let prices = args.prices;
+          let tariffNote = '';
+          if (prices === undefined) {
+            if (deps.tariffFile === undefined) {
+              return withData(
+                'No prices supplied and POLESTAR_TARIFF_FILE is unset: pass hourly prices as [{startsAt, price}, ...] or point POLESTAR_TARIFF_FILE at a local JSON tariff file.',
+                { feasible: false, needsPrices: true, reason: 'no price curve supplied' },
+                { vin: planVin },
+              );
+            }
+            try {
+              prices = tariffCurve(deps.tariffFile);
+              tariffNote = ` Prices from tariff file ${deps.tariffFile}.`;
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              return refusedPlan(`Tariff file unreadable: ${detail}.`, `tariff file unreadable: ${detail}`);
+            }
+          }
           const plan = planCheapestCharge({
-            prices: args.prices ?? [],
+            prices,
             socPct: soc,
             targetPct,
             capacityKwh,
@@ -297,7 +343,8 @@ export function advisorToolSpecs(deps: ToolDeps): ToolSpec[] {
             lines.push(`Estimated cost: ${plan.totalCost} (${plan.priceUnit})`);
             if (plan.reason) lines.push(`Note: ${plan.reason}`);
           }
-          lines.push('', `Assumptions: ${plan.assumptions.join('; ')}.`);
+          const assumptions = tariffNote !== '' ? [...plan.assumptions, tariffNote.trim()] : plan.assumptions;
+          lines.push('', `Assumptions: ${assumptions.join('; ')}.`);
           return withData(lines.join('\n'), {
             feasible: plan.feasible,
             ...(plan.reason !== undefined ? { reason: plan.reason } : {}),
@@ -308,7 +355,7 @@ export function advisorToolSpecs(deps: ToolDeps): ToolSpec[] {
             ...(plan.totalCost !== undefined ? { totalCost: plan.totalCost } : {}),
             ...(plan.totalGridEnergyKwh !== undefined ? { totalGridEnergyKwh: plan.totalGridEnergyKwh } : {}),
             priceUnit: plan.priceUnit,
-            assumptions: plan.assumptions,
+            assumptions,
           }, { vin: planVin });
         } catch (err) {
           return errorResult(err);
